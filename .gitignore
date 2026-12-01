@@ -1,0 +1,13 @@
+# Datos de las tiendas: NO se suben a internet
+*.csv
+*.xlsx
+*.xls
+
+# Diccionario confidencial de tiendas: NUNCA se sube
+diccionario*.txt
+
+# Archivos de Python y del entorno
+__pycache__/
+*.pyc
+.venv/
+.streamlit/secrets.toml
