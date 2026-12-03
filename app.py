@@ -44,7 +44,8 @@ COLUMNAS_HORAS = [f"H{i}" for i in range(1, 25)]
 
 # El diccionario de tiendas (código Sic -> nombre) NO está en el código,
 # por seguridad. Se carga desde un archivo .txt confidencial que el usuario
-# sube en la barra lateral. Formato: una línea por tienda "CódigoSic;Nombre".
+# sube en la barra lateral. Formato: una línea por tienda "Código;Nombre"
+# (el código es el Sic en el modo A y el ID en el modo B).
 
 # Equivalencias de los tipos de energía
 EQUIVALENCIAS_ENERGIA = {
@@ -52,6 +53,31 @@ EQUIVALENCIAS_ENERGIA = {
     "kVarhR": "Reactiva capacitiva",
     "kVarhD": "Reactiva inductiva",
     "kWhR": "Activa exportada",
+}
+
+# ----------------------------------------------------------
+# MODOS A y B: solo cambia la matriz que se recibe.
+# La del modo B se convierte a la estructura de la A al leerla,
+# así que todo lo demás es igual para las dos.
+# ----------------------------------------------------------
+MODO_A, MODO_B = "Modo A", "Modo B"
+
+COLUMNAS_MATRIZ_B = ["FECHA", "Id de Cliente", "Tipo de Energia"] + [f"Hora: {i}" for i in range(1, 25)] + ["TOTAL"]
+
+EQUIVALENCIAS_ENERGIA_B = {
+    "Activa": "Activa importada",
+    "Exportada": "Activa exportada",
+    "Reactiva": "Reactiva inductiva",
+    "Capacitiva": "Reactiva capacitiva",
+    "Penalizada": "Reactiva penalizada",  # ya viene calculada
+}
+
+# Textos y columnas que cambian según el modo
+MATRICES = {
+    MODO_A: {"archivo": "CSV", "extension": "csv", "codigo": "Sic", "linea": "CódigoSic;Nombre de la tienda",
+             "ejemplo": "Frt00000;1234", "fecha": "dd-mm-aaaa", "columnas": COLUMNAS_OBLIGATORIAS},
+    MODO_B: {"archivo": "Excel", "extension": "xlsx", "codigo": "ID", "linea": "ID;Nombre de la tienda",
+             "ejemplo": "1000000;1234", "fecha": "aaaa-mm-dd", "columnas": COLUMNAS_MATRIZ_B},
 }
 
 # Tipos de energía que necesita la fórmula de la Reactiva penalizada
@@ -90,7 +116,7 @@ class ErrorArchivo(Exception):
 
 
 # ==========================================================
-# BLOQUE 3 - LEER Y VALIDAR EL CSV
+# BLOQUE 3 - LEER Y VALIDAR LOS ARCHIVOS
 # ==========================================================
 
 def leer_csv(contenido: bytes) -> pd.DataFrame:
@@ -114,11 +140,42 @@ def leer_csv(contenido: bytes) -> pd.DataFrame:
     return df
 
 
-def leer_diccionario(contenido: bytes) -> tuple:
+def leer_excel(contenido: bytes) -> pd.DataFrame:
+    """Lee la primera hoja del Excel del modo B. El ID se lee como texto, para buscarlo en el diccionario."""
+    try:
+        df = pd.read_excel(io.BytesIO(contenido), dtype={"Id de Cliente": str}, engine="openpyxl")
+    except Exception as e:
+        raise ErrorArchivo(f"No se pudo leer el archivo como Excel (.xlsx). Detalle: {e}")
+    df.columns = [str(c).strip() for c in df.columns]
+    return df.dropna(how="all")
+
+
+def leer_matriz(contenido: bytes, matriz: str) -> pd.DataFrame:
+    """Lee el archivo tal como viene, según el modo (A = CSV, B = Excel)."""
+    return leer_excel(contenido) if matriz == MODO_B else leer_csv(contenido)
+
+
+def convertir_matriz_b(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Pasa la matriz del modo B a la estructura de la del modo A: mismos nombres
+    y orden de columnas, y fechas dd-mm-aaaa. Descarta la "Potencia".
+    """
+    horas = [str(i) for i in range(24)]
+    df = df[COLUMNAS_MATRIZ_B].set_axis(["Fecha", "Sic", "Id Var"] + horas + ["Total"], axis=1)
+    df["Id Var"] = df["Id Var"].astype(str).str.strip()
+    df = df[df["Id Var"] != "Potencia"].copy()
+    df["Id Var"] = df["Id Var"].replace(EQUIVALENCIAS_ENERGIA_B)
+    if "Reactiva penalizada" not in set(df["Id Var"]):
+        raise ErrorArchivo('El archivo no trae filas de "Penalizada" en la columna "Tipo de Energia".')
+    df["Fecha"] = pd.to_datetime(df["Fecha"], format="%Y-%m-%d", errors="coerce").dt.strftime("%d-%m-%Y")
+    return df[["Fecha", "Sic", "Id Var", "Total"] + horas]
+
+
+def leer_diccionario(contenido: bytes, matriz: str = MODO_A) -> tuple:
     """
     Lee el diccionario de tiendas (.txt) a partir de sus bytes.
-    Formato: una línea por tienda  ->  CódigoSic;Nombre de la tienda
-    Se ignoran las líneas vacías, las que empiezan con # y el encabezado "Sic;Nombre".
+    Formato: una línea por tienda  ->  Código;Nombre de la tienda
+    Se ignoran las líneas vacías, las que empiezan con # y el encabezado ("Sic;Nombre" o "ID;Nombre").
     Primero intenta con UTF-8 y, si falla, con latin-1.
     Devuelve (diccionario, avisos).
     """
@@ -137,7 +194,7 @@ def leer_diccionario(contenido: bytes) -> tuple:
             malas.append(numero)
             continue
         sic, nombre = partes[0].strip(), partes[1].strip()
-        if sic.lower() == "sic" and nombre.lower() == "nombre":
+        if sic.lower() in ("sic", "id") and nombre.lower() == "nombre":
             continue  # encabezado
         if sic in mapa and mapa[sic] != nombre:
             repetidos.append(sic)
@@ -146,20 +203,20 @@ def leer_diccionario(contenido: bytes) -> tuple:
     if not mapa:
         raise ErrorArchivo(
             "El diccionario de tiendas está vacío o no tiene el formato correcto. "
-            "Cada línea debe ser: CódigoSic;Nombre de la tienda (por ejemplo: Frt00000;1234)."
+            f"Cada línea debe ser: {MATRICES[matriz]['linea']} (por ejemplo: {MATRICES[matriz]['ejemplo']})."
         )
     avisos = []
     if malas:
         lista = ", ".join(map(str, malas[:20])) + ("…" if len(malas) > 20 else "")
-        avisos.append(f"En el diccionario se ignoraron {len(malas)} línea(s) sin el formato CódigoSic;Nombre (líneas {lista}).")
+        avisos.append(f"En el diccionario se ignoraron {len(malas)} línea(s) sin el formato {MATRICES[matriz]['linea']} (líneas {lista}).")
     if repetidos:
         avisos.append(f"En el diccionario hay códigos repetidos con nombres distintos; se usó el último: {', '.join(sorted(set(repetidos)))}")
     return mapa, avisos
 
 
-def validar_columnas(df: pd.DataFrame) -> None:
+def validar_columnas(df: pd.DataFrame, columnas=COLUMNAS_OBLIGATORIAS) -> None:
     """Revisa que estén todas las columnas obligatorias; si falta alguna, avisa cuáles."""
-    faltantes = [col for col in COLUMNAS_OBLIGATORIAS if col not in df.columns]
+    faltantes = [col for col in columnas if col not in df.columns]
     if faltantes:
         raise ErrorArchivo(
             "Al archivo le faltan estas columnas obligatorias: " + ", ".join(faltantes)
@@ -183,7 +240,7 @@ def limpiar_numero(val):
         return 0.0
 
 
-def preparar_datos(df: pd.DataFrame, avisos: list, mapa_tiendas: dict) -> pd.DataFrame:
+def preparar_datos(df: pd.DataFrame, avisos: list, mapa_tiendas: dict, matriz: str = MODO_A) -> pd.DataFrame:
     """
     Igual que en Colab:
     - Renombra 'Id Var' a 'tipo_energia'.
@@ -218,7 +275,7 @@ def preparar_datos(df: pd.DataFrame, avisos: list, mapa_tiendas: dict) -> pd.Dat
             codigos = sorted(sic_texto[no_encontrados].unique())
             nombres = nombres.fillna(sic_texto + " (sin nombre)")
             avisos.append(
-                f"Hay {len(codigos)} código(s) Sic que no están en el diccionario de tiendas. "
+                f"Hay {len(codigos)} código(s) {MATRICES[matriz]['codigo']} que no están en el diccionario de tiendas. "
                 f"Se muestran con su código: {', '.join(codigos)}"
             )
 
@@ -250,7 +307,7 @@ def preparar_datos(df: pd.DataFrame, avisos: list, mapa_tiendas: dict) -> pd.Dat
         descartadas = filas_antes - len(df)
         if descartadas:
             avisos.append(
-                f"Se descartaron {descartadas} fila(s) porque la fecha no tenía el formato dd-mm-aaaa."
+                f"Se descartaron {descartadas} fila(s) porque la fecha no tenía el formato {MATRICES[matriz]['fecha']}."
             )
 
     columnas_orden = ["Nombre", "Fecha", "tipo_energia"]
@@ -351,32 +408,41 @@ def crear_tabla_perfil(df: pd.DataFrame) -> pd.DataFrame:
 # PROCESAMIENTO COMPLETO (se guarda en caché)
 # ==========================================================
 
-def procesar(contenido: bytes, contenido_dic: bytes):
+# La memoria (caché) es de cada usuario: guarda solo el último archivo
+# y se borra cuando cierra la página. Nadie más puede usar esos datos.
+MEMORIA = {"scope": "session", "max_entries": 1}
+
+
+def procesar(contenido: bytes, contenido_dic: bytes, matriz: str = MODO_A):
     """
-    Hace todo el proceso a partir del archivo CSV y del diccionario de tiendas (.txt).
+    Hace todo el proceso a partir de la matriz (CSV o Excel) y del diccionario de tiendas (.txt).
+    En el modo B la Reactiva penalizada ya viene en el archivo: no se calcula.
     Devuelve: datos originales, datos procesados, tabla de consumo,
     tabla de perfil y la lista de avisos.
     """
-    mapa_tiendas, avisos = leer_diccionario(contenido_dic)
-    df_original = leer_csv(contenido)
-    validar_columnas(df_original)
-    df = preparar_datos(df_original, avisos, mapa_tiendas)
+    mapa_tiendas, avisos = leer_diccionario(contenido_dic, matriz)
+    df_original = leer_matriz(contenido, matriz)
+    validar_columnas(df_original, MATRICES[matriz]["columnas"])
+    entrada = convertir_matriz_b(df_original) if matriz == MODO_B else df_original
+    df = preparar_datos(entrada, avisos, mapa_tiendas, matriz)
     if df.empty:
-        raise ErrorArchivo("El archivo no tiene filas con fechas válidas (formato dd-mm-aaaa).")
-    df = calcular_reactiva_penalizada(df, avisos)
+        raise ErrorArchivo(f"El archivo no tiene filas con fechas válidas (formato {MATRICES[matriz]['fecha']}).")
+    if matriz == MODO_A:
+        df = calcular_reactiva_penalizada(df, avisos)
     tabla_consumo = crear_tabla_consumo(df)
     tabla_perfil = crear_tabla_perfil(df)
     return df_original, df, tabla_consumo, tabla_perfil, avisos
 
 
-@st.cache_data(show_spinner="Procesando el archivo...")
-def procesar_en_cache(contenido: bytes, contenido_dic: bytes):
+@st.cache_data(show_spinner="Procesando el archivo...", **MEMORIA)
+def procesar_en_cache(contenido: bytes, contenido_dic: bytes, matriz: str):
     """Igual que procesar(), pero Streamlit recuerda el resultado para no repetirlo."""
-    return procesar(contenido, contenido_dic)
+    return procesar(contenido, contenido_dic, matriz)
 
 
 # ==========================================================
 # BLOQUES 8 y 9 - EXCEL EN MEMORIA
+# Se crean solo al hacer clic en su botón de descarga (data=lambda: ...).
 # ==========================================================
 
 def generar_informe_tienda(df, tabla_consumo, tabla_perfil, tienda) -> bytes:
@@ -401,19 +467,6 @@ def generar_matriz_completa(df) -> bytes:
     salida = io.BytesIO()
     df.to_excel(salida, index=False, engine="openpyxl")
     return salida.getvalue()
-
-
-@st.cache_data(show_spinner="Preparando el informe de la tienda...")
-def informe_tienda_en_cache(contenido: bytes, contenido_dic: bytes, tienda: str, inicio, fin) -> bytes:
-    _, df, tabla_consumo, tabla_perfil, _ = procesar_en_cache(contenido, contenido_dic)
-    tablas = [filtrar_rango(tabla, inicio, fin) for tabla in (df, tabla_consumo, tabla_perfil)]
-    return generar_informe_tienda(*tablas, tienda)
-
-
-@st.cache_data(show_spinner="Preparando la matriz completa...")
-def matriz_completa_en_cache(contenido: bytes, contenido_dic: bytes) -> bytes:
-    _, df, _, _, _ = procesar_en_cache(contenido, contenido_dic)
-    return generar_matriz_completa(df)
 
 
 # ==========================================================
@@ -574,12 +627,14 @@ def ranking_penalizada(consumo_rango: pd.DataFrame) -> pd.DataFrame:
 # No cambia la fórmula: reparte la Reactiva penalizada ya calculada.
 # ==========================================================
 
-def repartir_penalizada(tabla_perfil: pd.DataFrame) -> pd.DataFrame:
+def repartir_penalizada(tabla_perfil: pd.DataFrame, matriz: str = MODO_A) -> pd.DataFrame:
     """
     Reparte la Reactiva penalizada de cada hora entre capacitiva e inductiva,
     en proporción a cuánto hubo de cada una en esa hora. Las dos partes
     siempre suman la penalizada. Ejemplo: penalizada 10, con 3 de capacitiva
     y 9 de inductiva -> 2,5 por capacitiva y 7,5 por inductiva.
+    En el modo B la penalizada del archivo no cuenta la capacitiva
+    (es la inductiva menos la mitad de la activa): toda es por inductiva.
     """
     def columna(tipo):
         if tipo in tabla_perfil.columns:
@@ -591,7 +646,8 @@ def repartir_penalizada(tabla_perfil: pd.DataFrame) -> pd.DataFrame:
     reparto = tabla_perfil[["Nombre", "Fecha", "Hora"]].copy()
     reparto.columns.name = None
     reparto["Penalizada"] = penalizada
-    reparto["Por capacitiva"] = (penalizada * capacitiva / suma.where(suma > 0)).fillna(0)
+    reparto["Por capacitiva"] = (
+        0.0 if matriz == MODO_B else (penalizada * capacitiva / suma.where(suma > 0)).fillna(0))
     reparto["Por inductiva"] = penalizada - reparto["Por capacitiva"]
     return reparto
 
@@ -623,11 +679,12 @@ def agregar_causa(tabla: pd.DataFrame, causas: pd.DataFrame, por_dia=False) -> p
     return tabla
 
 
-@st.cache_data(show_spinner=False)
-def causas_diarias_en_cache(contenido: bytes, contenido_dic: bytes) -> pd.DataFrame:
+@st.cache_data(show_spinner=False, **MEMORIA)
+def causas_diarias_en_cache(contenido: bytes, contenido_dic: bytes, matriz: str) -> pd.DataFrame:
     """Penalizada por capacitiva y por inductiva de cada tienda y día."""
-    tabla_perfil = procesar_en_cache(contenido, contenido_dic)[3]
-    return repartir_penalizada(tabla_perfil).groupby(["Nombre", "Fecha"], as_index=False)[COLUMNAS_CAUSA].sum()
+    tabla_perfil = procesar_en_cache(contenido, contenido_dic, matriz)[3]
+    reparto = repartir_penalizada(tabla_perfil, matriz)
+    return reparto.groupby(["Nombre", "Fecha"], as_index=False)[COLUMNAS_CAUSA].sum()
 
 
 # ==========================================================
@@ -682,9 +739,9 @@ def calidad_diaria(tabla_perfil: pd.DataFrame) -> pd.DataFrame:
     return datos.groupby(["Nombre", "Fecha"], as_index=False)["Horas en cero"].sum()
 
 
-@st.cache_data(show_spinner=False)
-def calidad_diaria_en_cache(contenido: bytes, contenido_dic: bytes) -> pd.DataFrame:
-    return calidad_diaria(procesar_en_cache(contenido, contenido_dic)[3])
+@st.cache_data(show_spinner=False, **MEMORIA)
+def calidad_diaria_en_cache(contenido: bytes, contenido_dic: bytes, matriz: str) -> pd.DataFrame:
+    return calidad_diaria(procesar_en_cache(contenido, contenido_dic, matriz)[3])
 
 
 def fechas_resumidas(fechas) -> str:
@@ -1023,8 +1080,7 @@ def generar_informe_analisis(consumo_rango, aumentos, picos, ranking, ver_rankin
         parrafo(f"Al menos {formato_numero(contexto['umbral_veces'], 1)} veces lo normal y sensibilidad "
                 f"{formato_numero(contexto['umbral_z'], 1)}", "Umbrales de picos")
         parrafo("Solo el más alto de cada tienda" if contexto["solo_mayor"] else "Todos", "Picos mostrados")
-    parrafo(f"La penalizada de cada hora se reparte entre capacitiva e inductiva según cuánto hubo de cada una. "
-            f"Con {PCT_CAUSA_CLARA} % o más de un lado, esa es la causa; si no, es Mixta.", "Columna Causa")
+    parrafo(contexto["explicacion_causa"], "Columna Causa")
     fila += 1
 
     if aumentos is not None or picos is not None:
@@ -1136,11 +1192,6 @@ def generar_informe_analisis(consumo_rango, aumentos, picos, ranking, ver_rankin
     salida = io.BytesIO()
     libro.save(salida)
     return salida.getvalue()
-
-
-@st.cache_data(show_spinner="Preparando el informe de alertas...", max_entries=10)
-def informe_analisis_en_cache(consumo_rango, aumentos, picos, ranking, ver_ranking, contexto, faltantes=None) -> bytes:
-    return generar_informe_analisis(consumo_rango, aumentos, picos, ranking, ver_ranking, contexto, faltantes)
 
 
 # ==========================================================
@@ -1380,21 +1431,36 @@ def mostrar_encabezado():
     )
 
 
-def mostrar_bienvenida(diccionario_cargado=False):
+def mostrar_bienvenida(matriz, diccionario_cargado=False):
+    if matriz is None:
+        st.info("👈 Para empezar, elige el **modo** en la barra lateral.")
+        return
+    datos = MATRICES[matriz]
     if not diccionario_cargado:
-        st.info("👈 Para empezar, carga el **diccionario de tiendas** (archivo TXT) en la barra lateral.")
+        st.info("👈 Ahora carga el **diccionario de tiendas** (archivo TXT) en la barra lateral.")
         st.markdown(
             "**El diccionario** es un archivo de texto confidencial con una tienda por línea, "
-            "con el formato `CódigoSic;Nombre de la tienda`. Pídeselo al responsable de la aplicación."
+            f"con el formato `{datos['linea']}`. Pídeselo al responsable de la aplicación."
         )
         return
     st.success("✅ Diccionario de tiendas cargado.")
-    st.info("👈 Ahora carga la matriz energética (archivo CSV) en la barra lateral.")
-    st.markdown(
-        "**El archivo debe:** estar separado por punto y coma (`;`), tener las fechas como "
-        "`dd-mm-aaaa`, usar coma decimal y traer estas columnas:"
-    )
-    st.code(", ".join(COLUMNAS_OBLIGATORIAS), language=None)
+    st.info(f"👈 Ahora carga la matriz energética (archivo {datos['archivo']}) en la barra lateral.")
+    if matriz == MODO_A:
+        st.markdown(
+            "**El archivo debe:** estar separado por punto y coma (`;`), tener las fechas como "
+            "`dd-mm-aaaa`, usar coma decimal y traer estas columnas:"
+        )
+    else:
+        st.markdown(
+            "**El archivo debe:** tener los datos en la primera hoja, las fechas como "
+            "`aaaa-mm-dd` y traer estas columnas:"
+        )
+    st.code(", ".join(datos["columnas"]), language=None)
+
+
+def hora_colombia() -> datetime:
+    """Fecha y hora de Colombia, aunque el servidor esté en otro país."""
+    return datetime.now(timezone(timedelta(hours=-5)))
 
 
 def fecha_corta(fecha) -> str:
@@ -1407,8 +1473,8 @@ def mostrar_resumen(df_original, df):
     st.subheader("📋 Resumen del archivo")
     c1, c2, c3 = st.columns(3)
     c1.metric("Filas", f"{len(df_original):,}".replace(",", "."))
-    c2.metric("Tiendas", df_original["Sic"].nunique())
-    c3.metric("Fechas", df_original["Fecha"].nunique())
+    c2.metric("Tiendas", df_original["Sic" if "Sic" in df_original else "Id de Cliente"].nunique())
+    c3.metric("Fechas", df_original["Fecha" if "Fecha" in df_original else "FECHA"].nunique())
     # Rango de fechas en letra pequeña debajo del número de fechas
     c3.caption(f"{fecha_corta(df['Fecha'].min())} - {fecha_corta(df['Fecha'].max())}")
 
@@ -1442,10 +1508,10 @@ def boton_informacion(nombre, avisos=(), error=None, df_original=None, df=None):
             ventana_informacion(nombre, avisos, error, df_original, df)
 
 
-def mostrar_error_archivo(archivo, mensaje):
-    """Error al procesar el CSV: botón rojo, mensaje y (si se puede leer) la vista previa en la ventana."""
+def mostrar_error_archivo(archivo, mensaje, matriz):
+    """Error al procesar la matriz: botón rojo, mensaje y (si se puede leer) la vista previa en la ventana."""
     try:
-        df_original = leer_csv(archivo.getvalue())
+        df_original = leer_matriz(archivo.getvalue(), matriz)
     except ErrorArchivo:
         df_original = None
     boton_informacion(archivo.name, error=mensaje, df_original=df_original)
@@ -1504,55 +1570,66 @@ def main():
     st.set_page_config(page_title="Análisis de matrices energéticas", page_icon="⚡", layout="wide")
     mostrar_encabezado()
 
-    # ---------- Barra lateral: cargar diccionario de tiendas (primero) ----------
+    # ---------- Barra lateral: elegir modo A o B (primero) ----------
     with st.sidebar:
-        st.header("1. Cargar diccionario de tiendas")
+        st.header("1. Elegir modo")
+        matriz = st.radio("Modo", [MODO_A, MODO_B], index=None, horizontal=True,
+                          key="matriz", label_visibility="collapsed")
+
+    if matriz is None:
+        mostrar_bienvenida(matriz)
+        return
+    datos = MATRICES[matriz]
+
+    # ---------- Barra lateral: cargar diccionario de tiendas ----------
+    with st.sidebar:
+        st.header("2. Cargar diccionario de tiendas")
         archivo_dic = st.file_uploader(
-            "Diccionario de tiendas (TXT)", type=["txt"],
+            "Diccionario de tiendas (TXT)", type=["txt"], key=f"diccionario_{matriz}",
             help="Haz clic para buscar el archivo o arrástralo aquí. "
-                 "Es el archivo confidencial con los códigos Sic y los nombres de las tiendas.",
+                 f"Es el archivo confidencial con los códigos {datos['codigo']} y los nombres de las tiendas.",
         )
 
     if archivo_dic is None:
-        mostrar_bienvenida()
+        mostrar_bienvenida(matriz)
         return
 
     contenido_dic = archivo_dic.getvalue()
     try:
-        leer_diccionario(contenido_dic)  # revisa el formato antes de pedir el CSV
+        leer_diccionario(contenido_dic, matriz)  # revisa el formato antes de pedir la matriz
     except ErrorArchivo as e:
         st.error(f"❌ {e}")
         return
 
-    # ---------- Barra lateral: cargar archivo CSV ----------
+    # ---------- Barra lateral: cargar la matriz (CSV o Excel) ----------
     with st.sidebar:
-        st.header("2. Cargar archivo")
+        st.header("3. Cargar archivo")
         archivo = st.file_uploader(
-            "Matriz energética (CSV)", type=["csv"],
+            f"Matriz energética ({datos['archivo']})", type=[datos["extension"]], key=f"archivo_{matriz}",
             help="Haz clic para buscar el archivo o arrástralo aquí.",
         )
 
     if archivo is None:
-        mostrar_bienvenida(diccionario_cargado=True)
+        mostrar_bienvenida(matriz, diccionario_cargado=True)
         return
 
     contenido = archivo.getvalue()
     try:
-        df_original, df, tabla_consumo, tabla_perfil, avisos = procesar_en_cache(contenido, contenido_dic)
+        df_original, df, tabla_consumo, tabla_perfil, avisos = procesar_en_cache(contenido, contenido_dic, matriz)
     except ErrorArchivo as e:
-        mostrar_error_archivo(archivo, str(e))
+        mostrar_error_archivo(archivo, str(e), matriz)
         return
     except Exception as e:
-        mostrar_error_archivo(archivo, f"Ocurrió un error inesperado al procesar el archivo: {e}")
+        mostrar_error_archivo(archivo, f"Ocurrió un error inesperado al procesar el archivo: {e}", matriz)
         return
 
     boton_informacion(archivo.name, avisos, df_original=df_original, df=df)
 
-    # ---------- Barra lateral: elegir modo ----------
+    # ---------- Barra lateral: elegir vista ----------
     with st.sidebar:
-        st.header("3. Elegir modo")
+        st.header("4. Elegir vista")
         modo = st.radio(
-            "Modo", [MODO_TIENDA, MODO_GLOBAL, MODO_ANALISIS, MODO_COMPARAR],
+            "Vista", [MODO_TIENDA, MODO_GLOBAL, MODO_ANALISIS, MODO_COMPARAR],
             label_visibility="collapsed",
         )
 
@@ -1560,12 +1637,12 @@ def main():
 
     st.divider()
     if modo == MODO_TIENDA:
-        mostrar_modo_tienda(contenido, contenido_dic, tabla_consumo, tabla_perfil)
+        mostrar_modo_tienda(df, tabla_consumo, tabla_perfil, matriz)
     elif modo == MODO_GLOBAL:
         mostrar_modo_global(tabla_consumo)
     elif modo == MODO_ANALISIS:
-        mostrar_modo_analisis(tabla_consumo, causas_diarias_en_cache(contenido, contenido_dic),
-                              calidad_diaria_en_cache(contenido, contenido_dic))
+        mostrar_modo_analisis(tabla_consumo, causas_diarias_en_cache(contenido, contenido_dic, matriz),
+                              calidad_diaria_en_cache(contenido, contenido_dic, matriz), matriz)
     else:
         mostrar_modo_comparar(tabla_consumo)
 
@@ -1580,7 +1657,7 @@ MODO_ANALISIS = "🔎 Análisis"
 MODO_COMPARAR = "⚖️ Comparar períodos"
 
 
-def mostrar_mapa_calor(reparto):
+def mostrar_mapa_calor(reparto, matriz):
     """Apartado del modo 'Por tienda': cuándo hay Reactiva penalizada y qué la causa."""
     st.subheader("🔥 Mapa de calor de Reactiva penalizada")
     total = reparto["Penalizada"].sum()
@@ -1605,21 +1682,23 @@ def mostrar_mapa_calor(reparto):
     st.caption(
         "Cada fila es un día y cada columna una hora (H1 = de 0:00 a 1:00). Azul = penalización baja o nula, "
         "amarillo = media, rojo = alta; "
-        "fila vacía = día sin datos. " + EXPLICACION_CAUSA
+        "fila vacía = día sin datos. **Causa:** " + EXPLICACION_CAUSA[matriz]
     )
 
 
-EXPLICACION_CAUSA = (
-    "**Causa:** la penalizada de cada hora se reparte entre capacitiva e inductiva según cuánto hubo de cada una. "
-    f"Con {PCT_CAUSA_CLARA}% o más de un lado, esa es la causa; si no, es Mixta."
-)
+EXPLICACION_CAUSA = {
+    MODO_A: "La penalizada de cada hora se reparte entre capacitiva e inductiva según cuánto hubo de cada una. "
+            f"Con {PCT_CAUSA_CLARA} % o más de un lado, esa es la causa; si no, es Mixta.",
+    MODO_B: "La penalizada que trae el archivo no cuenta la capacitiva: es la inductiva que pasa de la mitad "
+            "de la activa. Por eso la causa siempre es Inductiva.",
+}
 
 
-def mostrar_modo_tienda(contenido, contenido_dic, tabla_consumo, tabla_perfil):
+def mostrar_modo_tienda(df, tabla_consumo, tabla_perfil, matriz):
     # ---------- Barra lateral: elegir tienda ----------
     tiendas = sorted(tabla_consumo["Nombre"].unique())
     with st.sidebar:
-        st.header("4. Elegir tienda")
+        st.header("5. Elegir tienda")
         recordar_opcion("tienda_elegida", tiendas)
         tienda = st.selectbox(
             "Tienda", tiendas, key="tienda_elegida",
@@ -1667,7 +1746,7 @@ def mostrar_modo_tienda(contenido, contenido_dic, tabla_consumo, tabla_perfil):
 
     # ---------- Mapa de calor y causa de la penalización ----------
     if ver_mapa:
-        mostrar_mapa_calor(repartir_penalizada(perfil_tienda))
+        mostrar_mapa_calor(repartir_penalizada(perfil_tienda, matriz), matriz)
 
     # ---------- Tabla de consumo diario ----------
     if ver_tabla:
@@ -1688,22 +1767,24 @@ def mostrar_modo_tienda(contenido, contenido_dic, tabla_consumo, tabla_perfil):
     with d1:
         st.download_button(
             "Descargar informe de la tienda",
-            data=informe_tienda_en_cache(contenido, contenido_dic, tienda, inicio, fin),
+            data=lambda: generar_informe_tienda(
+                filtrar_rango(df, inicio, fin), consumo_tienda, perfil_tienda, tienda),
             file_name=f"Informe_{tienda}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            type="primary", width="stretch",
+            type="primary", width="stretch", key="descargar_tienda", on_click="ignore",
         )
         st.caption("Hojas: Matriz Energética, Consumo Diario y Perfil Horario. "
                    f"Incluye del {fecha_corta(inicio)} al {fecha_corta(fin)}.")
     with d2:
         st.download_button(
             "Descargar matriz completa procesada",
-            data=matriz_completa_en_cache(contenido, contenido_dic),
-            file_name=f"DataFrame_Actualizado_{pd.Timestamp.now().strftime('%Y%m%d_%H%M%S')}.xlsx",
+            data=lambda: generar_matriz_completa(df),
+            file_name=f"DataFrame_Actualizado_{hora_colombia().strftime('%Y%m%d_%H%M%S')}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            width="stretch",
+            width="stretch", key="descargar_matriz", on_click="ignore",
         )
-        st.caption("Todas las tiendas y todas las fechas del archivo, incluida la Reactiva penalizada.")
+        st.caption("Todas las tiendas y todas las fechas del archivo, incluida la Reactiva penalizada. "
+                   "Se prepara al hacer clic: con archivos grandes puede tardar cerca de un minuto.")
 
 
 # ==========================================================
@@ -1883,7 +1964,7 @@ def controles_umbrales(ver_aumentos, ver_picos):
     return aumento, veces, sensibilidad
 
 
-def mostrar_modo_analisis(tabla_consumo, causas, calidad):
+def mostrar_modo_analisis(tabla_consumo, causas, calidad, matriz):
     st.header("🔎 Análisis de Reactiva penalizada")
 
     rango = selector_rango(tabla_consumo, "rango_analisis")
@@ -2047,26 +2128,26 @@ def mostrar_modo_analisis(tabla_consumo, causas, calidad):
         if not (ver_aumentos or ver_picos or ver_ranking or ver_faltantes):
             st.info("Activa al menos un apartado para ver las alertas y descargar el informe.")
             return
-        ahora = datetime.now(timezone(timedelta(hours=-5)))  # hora de Colombia
+        ahora = hora_colombia()
         contexto = {
             "inicio": inicio, "fin": fin, "excluidas": excluidas,
             "umbral_aumento": umbral_aumento, "umbral_veces": umbral_veces, "umbral_z": umbral_z,
             "solo_mayor": st.session_state["solo_pico_mayor"], "generado": fecha_corta(ahora.date()),
-            "causa": texto_causa(*causas[COLUMNAS_CAUSA].sum()),
+            "causa": texto_causa(*causas[COLUMNAS_CAUSA].sum()), "explicacion_causa": EXPLICACION_CAUSA[matriz],
         }
         st.download_button(
             "📥 Descargar informe de alertas (Excel)",
-            data=informe_analisis_en_cache(
+            data=lambda: generar_informe_analisis(
                 consumo_rango, aumentos, picos, ranking, ver_ranking, contexto, faltantes),
             file_name=f"Informe_Alertas_{ahora.strftime('%Y%m%d_%H%M%S')}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            type="primary", key="descargar_alertas",
+            type="primary", key="descargar_alertas", on_click="ignore",
         )
         st.caption(
             "Incluye solo lo que ves ahora: rango de fechas, tiendas, umbrales y apartados activos. "
             f"Trae los datos de todas las tiendas con alertas y gráficas del top {TOP_GRAFICAS} de cada apartado."
         )
-        st.caption(EXPLICACION_CAUSA + " En la tabla de picos es la causa de ese día; en las otras, la de todo el rango.")
+        st.caption("**Causa:** " + EXPLICACION_CAUSA[matriz] + " En la tabla de picos es la causa de ese día; en las otras, la de todo el rango.")
 
 
 # ==========================================================
