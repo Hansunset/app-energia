@@ -10,12 +10,23 @@
 # ==========================================================
 
 import io
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
+from openpyxl import Workbook
+from openpyxl.chart import BarChart, LineChart, Reference
+from openpyxl.chart.label import DataLabelList
+from openpyxl.chart.shapes import GraphicalProperties
+from openpyxl.drawing.line import LineProperties
+from openpyxl.formatting.rule import DataBarRule
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.pagebreak import Break
+from openpyxl.worksheet.properties import PageSetupProperties
 
 
 # ==========================================================
@@ -64,12 +75,14 @@ ORDEN_ENERGIAS = [
 ]
 
 # ----------------------------------------------------------
-# UMBRALES DEL MODO "ANÁLISIS" (se pueden ajustar aquí)
+# UMBRALES DEL MODO "ANÁLISIS" (valores por defecto; se cambian en la página)
 # ----------------------------------------------------------
 MIN_DIAS_ANALISIS = 6        # días mínimos de una tienda en el rango para analizarla
-UMBRAL_AUMENTO_PCT = 20      # % mínimo de aumento (2ª mitad vs 1ª mitad) para alertar
+UMBRAL_AUMENTO_PCT = 20.0    # % mínimo de aumento (2ª mitad vs 1ª mitad) para alertar
 UMBRAL_PICO_Z = 3.5          # qué tan lejos de lo normal debe estar un día para ser pico
 UMBRAL_PICO_VECES = 1.5      # además, el pico debe ser al menos 1,5 veces lo normal
+PCT_SIN_CAMBIO = 5           # al comparar períodos, un cambio menor a este % no se considera importante
+PCT_CAUSA_CLARA = 70         # % desde el que la causa es "Inductiva" o "Capacitiva"; si no, "Mixta"
 
 
 class ErrorArchivo(Exception):
@@ -391,9 +404,10 @@ def generar_matriz_completa(df) -> bytes:
 
 
 @st.cache_data(show_spinner="Preparando el informe de la tienda...")
-def informe_tienda_en_cache(contenido: bytes, contenido_dic: bytes, tienda: str) -> bytes:
+def informe_tienda_en_cache(contenido: bytes, contenido_dic: bytes, tienda: str, inicio, fin) -> bytes:
     _, df, tabla_consumo, tabla_perfil, _ = procesar_en_cache(contenido, contenido_dic)
-    return generar_informe_tienda(df, tabla_consumo, tabla_perfil, tienda)
+    tablas = [filtrar_rango(tabla, inicio, fin) for tabla in (df, tabla_consumo, tabla_perfil)]
+    return generar_informe_tienda(*tablas, tienda)
 
 
 @st.cache_data(show_spinner="Preparando la matriz completa...")
@@ -433,11 +447,11 @@ def serie_penalizada(consumo_rango: pd.DataFrame, tienda: str) -> pd.DataFrame:
     return datos.fillna(0).sort_values("Fecha").reset_index(drop=True)
 
 
-def detectar_aumentos(consumo_rango: pd.DataFrame) -> pd.DataFrame:
+def detectar_aumentos(consumo_rango: pd.DataFrame, umbral_pct=UMBRAL_AUMENTO_PCT) -> pd.DataFrame:
     """
     Tiendas cuya Reactiva penalizada sube con el tiempo.
     - Compara el promedio diario de la 2ª mitad del rango contra la 1ª mitad.
-    - Alerta si la tendencia (línea recta) sube y el aumento es >= UMBRAL_AUMENTO_PCT
+    - Alerta si la tendencia (línea recta) sube y el aumento es >= umbral_pct
       (o si antes era 0 y ahora aparece).
     - Clasifica: "Abrupto" si los datos se parecen más a un salto (escalón)
       que a una subida constante; si no, "Gradual".
@@ -460,7 +474,7 @@ def detectar_aumentos(consumo_rango: pd.DataFrame) -> pd.DataFrame:
 
         if prom_inicio > 0:
             aumento_pct = (prom_final - prom_inicio) / prom_inicio * 100
-            if aumento_pct < UMBRAL_AUMENTO_PCT:
+            if aumento_pct < umbral_pct:
                 continue
         else:
             aumento_pct = np.nan  # antes era 0: no se puede calcular el %
@@ -495,12 +509,13 @@ def detectar_aumentos(consumo_rango: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(filas).sort_values("_aumento", ascending=False)[columnas].reset_index(drop=True)
 
 
-def detectar_picos(consumo_rango: pd.DataFrame) -> pd.DataFrame:
+def detectar_picos(consumo_rango: pd.DataFrame, umbral_z=UMBRAL_PICO_Z,
+                   umbral_veces=UMBRAL_PICO_VECES) -> pd.DataFrame:
     """
     Días con Reactiva penalizada muy por encima de lo normal en esa tienda.
     "Normal" = la mediana de la tienda en el rango. Un día es pico si se aleja
-    de lo normal más de UMBRAL_PICO_Z veces la variación típica (MAD) y además
-    es al menos UMBRAL_PICO_VECES veces lo normal.
+    de lo normal más de umbral_z veces la variación típica (MAD) y además
+    es al menos umbral_veces veces lo normal.
     """
     filas = []
     for tienda, grupo in consumo_rango.groupby("Nombre"):
@@ -512,11 +527,11 @@ def detectar_picos(consumo_rango: pd.DataFrame) -> pd.DataFrame:
         normal = np.median(valores)
         variacion = 1.4826 * np.median(np.abs(valores - normal))
         if variacion > 0:
-            es_pico = (valores - normal) / variacion > UMBRAL_PICO_Z
+            es_pico = (valores - normal) / variacion > umbral_z
         else:
             # Casi todos los días son iguales: cualquier día por encima es raro
             es_pico = valores > normal
-        es_pico &= valores >= UMBRAL_PICO_VECES * normal
+        es_pico &= valores >= umbral_veces * normal
         es_pico &= valores > 0
 
         for i in np.flatnonzero(es_pico):
@@ -536,6 +551,11 @@ def detectar_picos(consumo_rango: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(filas).sort_values("_exceso", ascending=False)[columnas].reset_index(drop=True)
 
 
+def solo_pico_mas_alto(picos: pd.DataFrame) -> pd.DataFrame:
+    """Deja un solo pico por tienda: el más alto (la tabla ya viene ordenada de mayor a menor)."""
+    return picos.drop_duplicates("Tienda").reset_index(drop=True)
+
+
 def ranking_penalizada(consumo_rango: pd.DataFrame) -> pd.DataFrame:
     """Tiendas ordenadas de mayor a menor Reactiva penalizada total en el rango."""
     datos = consumo_rango.copy()
@@ -547,6 +567,580 @@ def ranking_penalizada(consumo_rango: pd.DataFrame) -> pd.DataFrame:
     tabla = tabla.sort_values("Total", ascending=False).reset_index(drop=True)
     tabla.insert(0, "Puesto", range(1, len(tabla) + 1))
     return tabla
+
+
+# ==========================================================
+# CAUSA DE LA PENALIZACIÓN (capacitiva o inductiva)
+# No cambia la fórmula: reparte la Reactiva penalizada ya calculada.
+# ==========================================================
+
+def repartir_penalizada(tabla_perfil: pd.DataFrame) -> pd.DataFrame:
+    """
+    Reparte la Reactiva penalizada de cada hora entre capacitiva e inductiva,
+    en proporción a cuánto hubo de cada una en esa hora. Las dos partes
+    siempre suman la penalizada. Ejemplo: penalizada 10, con 3 de capacitiva
+    y 9 de inductiva -> 2,5 por capacitiva y 7,5 por inductiva.
+    """
+    def columna(tipo):
+        if tipo in tabla_perfil.columns:
+            return tabla_perfil[tipo].fillna(0)
+        return pd.Series(0.0, index=tabla_perfil.index)
+
+    penalizada, capacitiva = columna("Reactiva penalizada"), columna("Reactiva capacitiva")
+    suma = capacitiva + columna("Reactiva inductiva")
+    reparto = tabla_perfil[["Nombre", "Fecha", "Hora"]].copy()
+    reparto.columns.name = None
+    reparto["Penalizada"] = penalizada
+    reparto["Por capacitiva"] = (penalizada * capacitiva / suma.where(suma > 0)).fillna(0)
+    reparto["Por inductiva"] = penalizada - reparto["Por capacitiva"]
+    return reparto
+
+
+COLUMNAS_CAUSA = ["Por capacitiva", "Por inductiva"]
+
+
+def texto_causa(capacitiva, inductiva) -> str:
+    """Ejemplos: 'Inductiva (85%)', 'Capacitiva (92%)', 'Mixta (55% inductiva)'."""
+    total = capacitiva + inductiva
+    if not total > 0:
+        return "—"
+    pct = inductiva / total * 100
+    if pct >= PCT_CAUSA_CLARA:
+        return f"Inductiva ({pct:.0f}%)"
+    if 100 - pct >= PCT_CAUSA_CLARA:
+        return f"Capacitiva ({100 - pct:.0f}%)"
+    return f"Mixta ({pct:.0f}% inductiva)"
+
+
+def agregar_causa(tabla: pd.DataFrame, causas: pd.DataFrame, por_dia=False) -> pd.DataFrame:
+    """Agrega la columna 'Causa': la de cada tienda en el rango o, con por_dia, la de ese día."""
+    claves = ["Nombre", "Fecha"] if por_dia else ["Nombre"]
+    sumas = causas.groupby(claves)[COLUMNAS_CAUSA].sum()
+    textos = {clave: texto_causa(*valores) for clave, valores in zip(sumas.index, sumas.to_numpy())}
+    filas = zip(tabla["Tienda"], tabla["Fecha"]) if por_dia else tabla["Tienda"]
+    tabla = tabla.copy()
+    tabla["Causa"] = [textos.get(clave, "—") for clave in filas]
+    return tabla
+
+
+@st.cache_data(show_spinner=False)
+def causas_diarias_en_cache(contenido: bytes, contenido_dic: bytes) -> pd.DataFrame:
+    """Penalizada por capacitiva y por inductiva de cada tienda y día."""
+    tabla_perfil = procesar_en_cache(contenido, contenido_dic)[3]
+    return repartir_penalizada(tabla_perfil).groupby(["Nombre", "Fecha"], as_index=False)[COLUMNAS_CAUSA].sum()
+
+
+# ==========================================================
+# COMPARAR DOS PERÍODOS
+# Usa promedios diarios, para que sea justo aunque los
+# períodos tengan distinta cantidad de días.
+# ==========================================================
+
+def promedios_por_tienda(consumo: pd.DataFrame, periodo) -> pd.DataFrame:
+    """Promedio diario de cada tienda (filas) y tipo de energía (columnas) en un período."""
+    datos = filtrar_rango(consumo, *periodo).drop(columns="Fecha")
+    return datos.fillna(0).groupby("Nombre").mean()
+
+
+def comparar_totales(prom_a: pd.DataFrame, prom_b: pd.DataFrame) -> pd.DataFrame:
+    """Suma de los promedios diarios de las tiendas, por tipo de energía, en cada período."""
+    tipos = [t for t in ORDEN_ENERGIAS if t in prom_a.columns] + [t for t in prom_a.columns if t not in ORDEN_ENERGIAS]
+    a, b = prom_a[tipos].sum(), prom_b[tipos].sum()
+    return pd.DataFrame({
+        "Tipo de energía": tipos, "Período A": a.to_numpy(), "Período B": b.to_numpy(),
+        "Cambio": (b - a).to_numpy(), "Cambio (%)": ((b - a) / a.where(a > 0) * 100).to_numpy(),
+    })
+
+
+def comparar_tiendas(prom_a: pd.DataFrame, prom_b: pd.DataFrame, energia: str) -> pd.DataFrame:
+    """Compara cada tienda en un tipo de energía; primero las que más subieron."""
+    sube, baja = (("🔴 Empeoró", "🟢 Mejoró") if energia == "Reactiva penalizada" else ("🔺 Subió", "🔻 Bajó"))
+    tabla = pd.DataFrame({"Período A": prom_a[energia], "Período B": prom_b[energia]})
+    tabla["Cambio"] = tabla["Período B"] - tabla["Período A"]
+    tabla["Cambio (%)"] = tabla["Cambio"] / tabla["Período A"].where(tabla["Período A"] > 0) * 100
+    importante = (tabla["Cambio"] != 0) & ~(tabla["Cambio (%)"].abs() < PCT_SIN_CAMBIO)
+    tabla["Resultado"] = np.select(
+        [importante & (tabla["Cambio"] > 0), importante & (tabla["Cambio"] < 0)], [sube, baja], "⚪ Sin cambio importante")
+    tabla = tabla.rename_axis("Tienda").reset_index().sort_values("Cambio", ascending=False)
+    return tabla.reset_index(drop=True)
+
+
+# ==========================================================
+# DATOS FALTANTES
+# Al limpiar los números, un dato vacío queda en 0. Por eso se
+# buscan días que no están y horas en las que la tienda no
+# consumió ni entregó energía activa.
+# ==========================================================
+
+def calidad_diaria(tabla_perfil: pd.DataFrame) -> pd.DataFrame:
+    """Cuántas horas en cero (sin activa importada ni exportada) tiene cada tienda en cada día."""
+    activa = pd.Series(0.0, index=tabla_perfil.index)
+    for tipo in ("Activa importada", "Activa exportada"):
+        if tipo in tabla_perfil.columns:
+            activa = activa + tabla_perfil[tipo].fillna(0).abs()
+    datos = pd.DataFrame({"Nombre": tabla_perfil["Nombre"], "Fecha": tabla_perfil["Fecha"], "Horas en cero": activa == 0})
+    return datos.groupby(["Nombre", "Fecha"], as_index=False)["Horas en cero"].sum()
+
+
+@st.cache_data(show_spinner=False)
+def calidad_diaria_en_cache(contenido: bytes, contenido_dic: bytes) -> pd.DataFrame:
+    return calidad_diaria(procesar_en_cache(contenido, contenido_dic)[3])
+
+
+def fechas_resumidas(fechas) -> str:
+    """Une los días seguidos. Ejemplo: '5/10/2026, 8/10/2026 al 12/10/2026'."""
+    tramos = []
+    for fecha in sorted(fechas):
+        if tramos and fecha - tramos[-1][1] == pd.Timedelta(days=1):
+            tramos[-1][1] = fecha
+        else:
+            tramos.append([fecha, fecha])
+    return ", ".join(fecha_corta(a) if a == b else f"{fecha_corta(a)} al {fecha_corta(b)}" for a, b in tramos)
+
+
+def detectar_faltantes(calidad: pd.DataFrame, inicio, fin, tiendas) -> tuple:
+    """
+    Busca en cada tienda días sin datos, días completos en cero y horas sueltas en cero.
+    Los días que no tiene NINGUNA tienda no cuentan como falla de cada una: se devuelven aparte.
+    Devuelve (tabla con las tiendas que tienen faltantes, fechas que no están en todo el archivo).
+    """
+    calidad = filtrar_rango(calidad, inicio, fin)
+    fechas = set(calidad["Fecha"])
+    sin_nadie = [f for f in pd.date_range(inicio, fin) if f not in fechas]
+    por_tienda = dict(list(calidad.groupby("Nombre")))
+    filas = []
+    for tienda in tiendas:
+        datos = por_tienda.get(tienda, calidad.iloc[:0])
+        faltan = fechas - set(datos["Fecha"])
+        en_cero = datos.loc[datos["Horas en cero"] == 24, "Fecha"]
+        horas = int(datos.loc[datos["Horas en cero"] < 24, "Horas en cero"].sum())
+        if not (faltan or len(en_cero) or horas):
+            continue
+        detalle = [f"Sin datos: {fechas_resumidas(faltan)}"] if faltan else []
+        if len(en_cero):
+            detalle.append(f"En cero: {fechas_resumidas(en_cero)}")
+        if horas:
+            detalle.append("Horas sueltas en cero: "
+                           + fechas_resumidas(datos.loc[datos["Horas en cero"].between(1, 23), "Fecha"]))
+        horas_malas = 24 * (len(faltan) + len(en_cero)) + horas
+        filas.append({
+            "Tienda": tienda, "Días sin datos": len(faltan), "Días en cero": len(en_cero),
+            "Horas sueltas en cero": horas, "Datos completos (%)": 100 - horas_malas / (24 * len(fechas)) * 100,
+            "Detalle": ". ".join(detalle),
+        })
+    columnas = ["Tienda", "Días sin datos", "Días en cero", "Horas sueltas en cero", "Datos completos (%)", "Detalle"]
+    tabla = pd.DataFrame(filas, columns=columnas).sort_values("Datos completos (%)", kind="stable")
+    return tabla.reset_index(drop=True), sin_nadie
+
+
+# ==========================================================
+# INFORME DE ALERTAS EN EXCEL (modo Análisis)
+# Recibe los resultados que se ven en pantalla, así que respeta
+# el rango, las tiendas excluidas, los umbrales y los apartados.
+# ==========================================================
+
+TOP_GRAFICAS = 10            # cuántas tiendas llevan gráfica en cada apartado
+AZUL_INFORME = "0B3D91"
+ROJO_INFORME = "EC4647"
+GRIS_TEXTO = "5B6472"
+NUM_2 = "#,##0.00"
+NUM_PCT = '0.0"%"'
+
+
+def _escribir(hoja, fila, columna, valor, formato=None, **estilo):
+    """Escribe una celda. Los textos siempre quedan como texto (nunca como fórmula)."""
+    if isinstance(valor, (float, np.floating)) and np.isnan(valor):
+        valor = None
+    if isinstance(valor, np.generic):
+        valor = valor.item()
+    if isinstance(valor, pd.Timestamp):
+        valor = valor.to_pydatetime()
+    if isinstance(valor, str) and valor.isdecimal() and str(int(valor)) == valor:
+        valor = int(valor)  # tiendas como "1234": evita el triángulo verde de Excel
+    celda = hoja.cell(fila, columna, valor)
+    if isinstance(valor, str):
+        celda.data_type = "s"
+    if formato:
+        celda.number_format = formato
+    for propiedad, dato in estilo.items():
+        setattr(celda, propiedad, dato)
+    return celda
+
+
+def _titulo_hoja(hoja, titulo, subtitulo, ultima_columna):
+    """Franja azul con el título y, debajo, una explicación corta."""
+    hoja.sheet_view.showGridLines = False
+    hoja.column_dimensions["A"].width = 2
+    for columna in range(1, ultima_columna + 1):
+        hoja.cell(1, columna).fill = PatternFill("solid", fgColor=AZUL_INFORME)
+    _escribir(hoja, 1, 2, titulo, font=Font(size=18, bold=True, color="FFFFFF"),
+              alignment=Alignment(vertical="center"))
+    hoja.row_dimensions[1].height = 38
+    hoja.merge_cells(start_row=2, start_column=2, end_row=2, end_column=ultima_columna)
+    _escribir(hoja, 2, 2, subtitulo, font=Font(size=10, italic=True, color=GRIS_TEXTO),
+              alignment=Alignment(vertical="center", wrap_text=True))
+    hoja.row_dimensions[2].height = 46
+    # Al imprimir: horizontal y todo el ancho en una página
+    hoja.page_setup.orientation = "landscape"
+    hoja.page_setup.fitToWidth = 1
+    hoja.page_setup.fitToHeight = 0
+    hoja.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
+
+
+def _escribir_tabla(hoja, tabla, fila, formatos, barra=None):
+    """Tabla con encabezado azul, filas alternas y filtros. 'barra' = columna con barras de color."""
+    borde = Border(bottom=Side(style="thin", color="DDE3EC"))
+    for j, nombre in enumerate(tabla.columns, start=2):
+        _escribir(hoja, fila, j, nombre, font=Font(bold=True, color="FFFFFF"),
+                  fill=PatternFill("solid", fgColor=AZUL_INFORME),
+                  alignment=Alignment(horizontal="center", vertical="center", wrap_text=True))
+    hoja.row_dimensions[fila].height = 34
+    for i, valores in enumerate(tabla.itertuples(index=False), start=fila + 1):
+        for j, (nombre, valor) in enumerate(zip(tabla.columns, valores), start=2):
+            es_numero = nombre in formatos and nombre != "Puesto"
+            celda = _escribir(
+                hoja, i, j, valor, formatos.get(nombre), border=borde,
+                alignment=Alignment(
+                    horizontal="left" if nombre == "Tienda" else ("right" if es_numero else "center")),
+            )
+            if nombre == "Tienda":
+                celda.font = Font(bold=True)
+            if (i - fila) % 2 == 0:
+                celda.fill = PatternFill("solid", fgColor="F4F7FB")
+    ultima = fila + len(tabla)
+    letra_fin = get_column_letter(len(tabla.columns) + 1)
+    hoja.auto_filter.ref = f"B{fila}:{letra_fin}{ultima}"
+    if barra and len(tabla):
+        letra = get_column_letter(list(tabla.columns).index(barra) + 2)
+        hoja.conditional_formatting.add(
+            f"{letra}{fila + 1}:{letra}{ultima}",
+            DataBarRule(start_type="num", start_value=0, end_type="max", color="F5A3A3"),
+        )
+
+
+def _anchos(hoja, anchos):
+    """Ancho de las columnas, empezando en la B."""
+    for j, ancho in enumerate(anchos, start=2):
+        hoja.column_dimensions[get_column_letter(j)].width = ancho
+
+
+def _graficas_tiendas(libro, datos, nombre_hoja, titulo, subtitulo, consumo_rango, tiendas, fechas_pico=None):
+    """
+    Hoja con una gráfica por tienda (2 por fila). Son gráficas propias de Excel.
+    Sin 'fechas_pico' dibuja la línea de tendencia; con 'fechas_pico' marca los picos.
+    """
+    hoja = libro.create_sheet(nombre_hoja)
+    _titulo_hoja(hoja, titulo, subtitulo, 22)
+    for n, tienda in enumerate(tiendas):
+        serie = serie_penalizada(consumo_rango, tienda)
+        valores = serie["Reactiva penalizada"].to_numpy(dtype=float)
+        if fechas_pico is None:
+            x = np.arange(len(valores))
+            pendiente, intercepto = np.polyfit(x, valores, 1)
+            extra, nombre_extra = pendiente * x + intercepto, "Tendencia"
+        else:
+            es_pico = serie["Fecha"].isin(fechas_pico[tienda]).to_numpy()
+            extra, nombre_extra = np.where(es_pico, valores, np.nan), "Pico"
+
+        # Datos de la gráfica: 3 columnas en la hoja "Datos de gráficas"
+        col = 1 if datos.max_column == 1 and datos.cell(1, 1).value is None else datos.max_column + 2
+        _escribir(datos, 1, col, f"{nombre_extra}: {tienda}", font=Font(bold=True))
+        for k, encabezado in enumerate(["Fecha", "Reactiva penalizada", nombre_extra]):
+            _escribir(datos, 2, col + k, encabezado, font=Font(bold=True))
+            datos.column_dimensions[get_column_letter(col + k)].width = 20 if k else 24
+        for i, (fecha, valor, otro) in enumerate(zip(serie["Fecha"], valores, extra), start=3):
+            _escribir(datos, i, col, fecha, "dd/mm/yyyy")
+            _escribir(datos, i, col + 1, valor, NUM_2)
+            _escribir(datos, i, col + 2, otro, NUM_2)
+        ultima = len(serie) + 2
+
+        grafica = LineChart()
+        grafica.title = f"{n + 1}. {tienda}"
+        grafica.height, grafica.width = 7.5, 17
+        grafica.add_data(Reference(datos, min_col=col + 1, max_col=col + 2, min_row=2, max_row=ultima),
+                         titles_from_data=True)
+        grafica.set_categories(Reference(datos, min_col=col, min_row=3, max_row=ultima))
+        linea, segunda = grafica.series
+        linea.graphicalProperties.line.solidFill = ROJO_INFORME
+        linea.graphicalProperties.line.width = 22000
+        linea.marker.symbol = "none"
+        linea.smooth = segunda.smooth = False
+        if fechas_pico is None:
+            segunda.graphicalProperties.line.solidFill = "5B5B5B"
+            segunda.graphicalProperties.line.dashStyle = "dash"
+            segunda.marker.symbol = "none"
+        else:
+            segunda.graphicalProperties.line.noFill = True
+            segunda.marker.symbol = "diamond"
+            segunda.marker.size = 10
+            segunda.marker.graphicalProperties.solidFill = AZUL_INFORME
+            segunda.marker.graphicalProperties.line.solidFill = "FFFFFF"
+        grafica.x_axis.number_format = "dd/mm"
+        grafica.y_axis.number_format = "#,##0"
+        grafica.y_axis.scaling.min = 0
+        grafica.y_axis.majorGridlines.spPr = GraphicalProperties(ln=LineProperties(solidFill="E3E7ED"))
+        grafica.x_axis.delete = grafica.y_axis.delete = False
+        grafica.x_axis.tickLblSkip = max(1, -(-len(serie) // 12))  # unas 12 fechas, para que se lean
+        grafica.legend.position = "b"
+        grafica.title.overlay = grafica.legend.overlay = False  # que no tapen el dibujo
+        hoja.add_chart(grafica, f"{'B' if n % 2 == 0 else 'L'}{4 + (n // 2) * 16}")
+        if n and n % 4 == 0:  # al imprimir: 4 gráficas por página, sin cortarlas
+            hoja.row_breaks.append(Break(id=2 + (n // 2) * 16))
+
+
+def tabla_alertas_por_tienda(aumentos, picos, ranking) -> pd.DataFrame:
+    """Una fila por tienda con alerta de aumento o de picos, primero las que tienen más alertas."""
+    filas = []
+    en_aumento = {} if aumentos is None else aumentos.set_index("Tienda")["Aumento (%)"].to_dict()
+    por_tienda = {} if picos is None else dict(list(picos.groupby("Tienda")["Reactiva penalizada del día"]))
+    for _, r in ranking.iterrows():
+        tienda = r["Tienda"]
+        if tienda not in en_aumento and tienda not in por_tienda:
+            continue
+        alertas = (["Aumento"] if tienda in en_aumento else []) + (["Picos"] if tienda in por_tienda else [])
+        fila = {"Tienda": tienda, "Alertas": " + ".join(alertas)}
+        if aumentos is not None:
+            pct = en_aumento.get(tienda, "—")
+            fila["Aumento (%)"] = "Nuevo" if not isinstance(pct, str) and np.isnan(pct) else pct
+        if picos is not None:
+            fila["Picos"] = len(por_tienda.get(tienda, []))
+            fila["Pico más alto"] = por_tienda[tienda].max() if tienda in por_tienda else "—"
+        fila["Total penalizada"] = r["Total"]
+        fila["% del total"] = r["% del total"]
+        fila["Causa"] = r["Causa"]
+        fila["_n"] = len(alertas)
+        filas.append(fila)
+    if not filas:
+        return pd.DataFrame()
+    return (pd.DataFrame(filas).sort_values(["_n", "Total penalizada"], ascending=False)
+            .drop(columns="_n").reset_index(drop=True))
+
+
+def generar_informe_analisis(consumo_rango, aumentos, picos, ranking, ver_ranking, contexto, faltantes=None) -> bytes:
+    """
+    Crea en memoria el Excel con el resumen de alertas.
+    'aumentos', 'picos' y 'faltantes' son None si ese apartado está oculto en pantalla.
+    """
+    libro = Workbook()
+    resumen = libro.active
+    resumen.title = "Resumen"
+    datos = libro.create_sheet("Datos de gráficas")
+    periodo = f"{fecha_corta(contexto['inicio'])} al {fecha_corta(contexto['fin'])}"
+
+    # ---------- Hoja 1: Resumen ----------
+    _titulo_hoja(resumen, "⚡ Informe de alertas de Reactiva penalizada",
+                 f"Período analizado: {periodo}   ·   Generado el {contexto['generado']}", 9)
+    resumen.row_dimensions[2].height = 24
+    _anchos(resumen, [30, 18, 16, 16, 16, 18, 14, 24])
+
+    tarjetas = [("Tiendas analizadas", len(ranking), "#,##0", AZUL_INFORME),
+                ("Reactiva penalizada total", ranking["Total"].sum(), "#,##0", AZUL_INFORME)]
+    if aumentos is not None:
+        tarjetas.append(("Tiendas en aumento", len(aumentos), "#,##0", ROJO_INFORME if len(aumentos) else "0F7B3A"))
+    if picos is not None:
+        tarjetas.append(("Tiendas con picos", picos["Tienda"].nunique(), "#,##0",
+                         ROJO_INFORME if len(picos) else "0F7B3A"))
+    for (c1, c2), (nombre, valor, formato, color) in zip([(2, 2), (3, 4), (5, 6), (7, 9)], tarjetas):
+        for fila, dato, fuente in [(4, nombre, Font(size=10, color=GRIS_TEXTO)),
+                                   (5, valor, Font(size=20, bold=True, color=color))]:
+            for c in range(c1, c2 + 1):
+                resumen.cell(fila, c).fill = PatternFill("solid", fgColor="F4F7FB")
+                if fila == 4:
+                    resumen.cell(fila, c).border = Border(top=Side(style="thick", color=color))
+            if c2 > c1:
+                resumen.merge_cells(start_row=fila, start_column=c1, end_row=fila, end_column=c2)
+            _escribir(resumen, fila, c1, dato, formato if fila == 5 else None, font=fuente,
+                      alignment=Alignment(horizontal="center", vertical="center"))
+    resumen.row_dimensions[4].height = 22
+    resumen.row_dimensions[5].height = 36
+
+    fila = 7
+
+    def seccion(texto):
+        nonlocal fila
+        _escribir(resumen, fila, 2, texto, font=Font(size=13, bold=True, color=AZUL_INFORME))
+        fila += 1
+
+    def parrafo(texto, etiqueta=None):
+        nonlocal fila
+        inicio_col = 3 if etiqueta else 2
+        if etiqueta:
+            _escribir(resumen, fila, 2, etiqueta, font=Font(bold=True, color=GRIS_TEXTO),
+                      alignment=Alignment(vertical="top"))
+        resumen.merge_cells(start_row=fila, start_column=inicio_col, end_row=fila, end_column=9)
+        _escribir(resumen, fila, inicio_col, texto, alignment=Alignment(wrap_text=True, vertical="top"))
+        lineas = -(-len(texto) // (90 if etiqueta else 115))
+        resumen.row_dimensions[fila].height = min(409, 16 * max(1, lineas))
+        fila += 1
+
+    seccion("Lo más importante")
+    if aumentos is not None:
+        if aumentos.empty:
+            parrafo("• Aumento: ninguna tienda muestra un aumento con el umbral elegido.")
+        else:
+            a = aumentos.iloc[0]
+            cambio = ("antes era 0" if np.isnan(a["Aumento (%)"])
+                      else f"+{formato_numero(a['Aumento (%)'], 1)} %")
+            desde = f", de golpe desde el {a['Desde']}" if a["Tipo de aumento"] == "Abrupto" else ", de forma gradual"
+            parrafo(f"• Mayor aumento: {a['Tienda']} pasó de {formato_numero(a['Promedio diario al inicio'])} a "
+                    f"{formato_numero(a['Promedio diario al final'])} en promedio diario ({cambio}){desde}.")
+    if picos is not None:
+        if picos.empty:
+            parrafo("• Picos: no se encontraron picos con los umbrales elegidos.")
+        else:
+            p = picos.iloc[0]
+            parrafo(f"• Mayor pico: {p['Tienda']} llegó a {formato_numero(p['Reactiva penalizada del día'])} el "
+                    f"{fecha_corta(p['Fecha'])}; su valor normal es {formato_numero(p['Valor normal (mediana)'])}.")
+    if ver_ranking and ranking["Total"].sum() > 0:
+        r = ranking.iloc[0]
+        parrafo(f"• Mayor Reactiva penalizada: {r['Tienda']} suma {formato_numero(r['Total'])}, "
+                f"el {formato_numero(r['% del total'], 1)} % del total.")
+        if len(ranking) > TOP_GRAFICAS:
+            parrafo(f"• Las {TOP_GRAFICAS} tiendas con más Reactiva penalizada concentran el "
+                    f"{formato_numero(ranking['% del total'].head(TOP_GRAFICAS).sum(), 1)} % del total.")
+    if contexto["causa"] != "—":
+        parrafo(f"• Causa de la penalización, sumando todas las tiendas: {contexto['causa']}.")
+    pocos_dias = int((ranking["Días"] < MIN_DIAS_ANALISIS).sum())
+    if pocos_dias and (aumentos is not None or picos is not None):
+        parrafo(f"• {pocos_dias} tienda(s) tienen menos de {MIN_DIAS_ANALISIS} días de datos en el período, "
+                "así que no se evaluaron aumentos ni picos en ellas.")
+    if faltantes is not None:
+        parrafo("• Datos faltantes: no se encontraron." if faltantes.empty else
+                f"• Datos faltantes: {len(faltantes)} tienda(s) tienen días u horas sin datos o en cero, "
+                "que pueden alterar las alertas.")
+    fila += 1
+
+    seccion("Qué incluye este informe")
+    apartados = [n for n, incluido in [("Reactiva en aumento", aumentos is not None),
+                                       ("Picos", picos is not None), ("Mayor Reactiva", ver_ranking),
+                                       ("Datos faltantes", faltantes is not None)] if incluido]
+    parrafo(", ".join(apartados), "Apartados")
+    excluidas = contexto["excluidas"]
+    parrafo(f"{len(excluidas)}: {', '.join(excluidas)}" if excluidas else "Ninguna", "Tiendas excluidas")
+    if aumentos is not None:
+        parrafo(f"{formato_numero(contexto['umbral_aumento'], 1)} % o más", "Umbral de aumento")
+    if picos is not None:
+        parrafo(f"Al menos {formato_numero(contexto['umbral_veces'], 1)} veces lo normal y sensibilidad "
+                f"{formato_numero(contexto['umbral_z'], 1)}", "Umbrales de picos")
+        parrafo("Solo el más alto de cada tienda" if contexto["solo_mayor"] else "Todos", "Picos mostrados")
+    parrafo(f"La penalizada de cada hora se reparte entre capacitiva e inductiva según cuánto hubo de cada una. "
+            f"Con {PCT_CAUSA_CLARA} % o más de un lado, esa es la causa; si no, es Mixta.", "Columna Causa")
+    fila += 1
+
+    if aumentos is not None or picos is not None:
+        seccion("Tiendas con alertas")
+        alertas = tabla_alertas_por_tienda(aumentos, picos, ranking)
+        if alertas.empty:
+            parrafo("✅ Ninguna tienda tiene alertas de aumento o picos.")
+        else:
+            _escribir_tabla(resumen, alertas, fila, {
+                "Aumento (%)": NUM_PCT, "Picos": "0", "Pico más alto": NUM_2,
+                "Total penalizada": NUM_2, "% del total": NUM_PCT}, barra="Total penalizada")
+
+    # ---------- Reactiva en aumento ----------
+    if aumentos is not None and not aumentos.empty:
+        tabla = aumentos.copy()
+        tabla["Aumento diario"] = tabla["Promedio diario al final"] - tabla["Promedio diario al inicio"]
+        tabla["Aumento (%)"] = tabla["Aumento (%)"].astype(object).where(tabla["Aumento (%)"].notna(), "Nuevo")
+        hoja = libro.create_sheet("Aumento")
+        _titulo_hoja(hoja, "📈 Tiendas con Reactiva penalizada en aumento",
+                     "Compara el promedio diario de la segunda mitad del período con el de la primera. "
+                     "Abrupto = subió de golpe desde la fecha indicada. Gradual = subió poco a poco. "
+                     "Nuevo = al inicio era 0.", 9)
+        _anchos(hoja, [30, 16, 14, 19, 19, 14, 24, 18])
+        _escribir_tabla(hoja, tabla, 4, {
+            "Promedio diario al inicio": NUM_2, "Promedio diario al final": NUM_2,
+            "Aumento (%)": NUM_PCT, "Aumento diario": NUM_2}, barra="Aumento diario")
+        hoja.freeze_panes = "C5"
+        _graficas_tiendas(
+            libro, datos, "Gráficas aumento", f"📈 Top {min(TOP_GRAFICAS, len(aumentos))} de aumentos",
+            "Tiendas con el mayor aumento diario. Línea roja = Reactiva penalizada de cada día; "
+            "línea gris = tendencia.", consumo_rango, aumentos["Tienda"].head(TOP_GRAFICAS).tolist())
+
+    # ---------- Picos ----------
+    if picos is not None and not picos.empty:
+        tabla = picos.copy()
+        tabla["Exceso sobre lo normal"] = tabla["Reactiva penalizada del día"] - tabla["Valor normal (mediana)"]
+        hoja = libro.create_sheet("Picos")
+        _titulo_hoja(hoja, "⚡ Picos de Reactiva penalizada",
+                     "Días muy por encima del valor normal (mediana) de la tienda en el período. "
+                     "\"Veces sobre lo normal\" queda vacío cuando el valor normal es 0.", 8)
+        _anchos(hoja, [30, 14, 20, 18, 18, 24, 20])
+        _escribir_tabla(hoja, tabla, 4, {
+            "Fecha": "dd/mm/yyyy", "Reactiva penalizada del día": NUM_2, "Valor normal (mediana)": NUM_2,
+            "Veces sobre lo normal": "0.0", "Exceso sobre lo normal": NUM_2}, barra="Exceso sobre lo normal")
+        hoja.freeze_panes = "C5"
+        tiendas = picos["Tienda"].drop_duplicates().head(TOP_GRAFICAS).tolist()
+        _graficas_tiendas(
+            libro, datos, "Gráficas picos", f"⚡ Top {len(tiendas)} de picos",
+            "Tiendas con los picos más grandes. Línea roja = Reactiva penalizada de cada día; "
+            "rombo azul = pico.", consumo_rango, tiendas,
+            fechas_pico={t: picos.loc[picos["Tienda"] == t, "Fecha"] for t in tiendas})
+
+    # ---------- Mayor Reactiva ----------
+    con_reactiva = ranking[ranking["Total"] > 0]
+    if ver_ranking and not con_reactiva.empty:
+        hoja = libro.create_sheet("Mayor Reactiva")
+        _titulo_hoja(hoja, "🏆 Tiendas con mayor Reactiva penalizada",
+                     f"Total del período, de mayor a menor. La gráfica muestra las {TOP_GRAFICAS} mayores; "
+                     "la tabla, todas las que tienen Reactiva penalizada.", 18)
+        _anchos(hoja, [10, 30, 18, 18, 10, 14, 24])
+        _escribir_tabla(hoja, con_reactiva, 4, {
+            "Puesto": "0", "Total": NUM_2, "Promedio diario": NUM_2, "Días": "0", "% del total": NUM_PCT},
+            barra="Total")
+        hoja.freeze_panes = "A5"
+        cantidad = min(TOP_GRAFICAS, len(con_reactiva))
+        barras = BarChart()
+        barras.type = "bar"
+        barras.title = f"Top {cantidad} del período"
+        barras.height, barras.width = 11, 18
+        barras.gapWidth = 45
+        barras.add_data(Reference(hoja, min_col=4, min_row=5, max_row=4 + cantidad))
+        barras.set_categories(Reference(hoja, min_col=3, min_row=5, max_row=4 + cantidad))
+        barras.series[0].graphicalProperties.solidFill = ROJO_INFORME
+        barras.dataLabels = DataLabelList()
+        barras.dataLabels.showVal = True
+        barras.dataLabels.showSerName = barras.dataLabels.showCatName = barras.dataLabels.showLegendKey = False
+        barras.dataLabels.numFmt = "#,##0"
+        barras.x_axis.scaling.orientation = "maxMin"  # la mayor arriba
+        barras.x_axis.delete = False
+        barras.y_axis.delete = True
+        barras.y_axis.scaling.min = 0
+        barras.y_axis.majorGridlines = None
+        barras.legend = None
+        barras.title.overlay = False
+        hoja.add_chart(barras, "J4")
+
+    # ---------- Datos faltantes ----------
+    if faltantes is not None and not faltantes.empty:
+        hoja = libro.create_sheet("Datos faltantes")
+        _titulo_hoja(hoja, "🕳️ Datos faltantes",
+                     "Días sin datos y horas en las que la tienda no consumió ni entregó energía activa. "
+                     "Pueden ser fallas del medidor o de la comunicación. Primero, las menos completas.", 7)
+        _anchos(hoja, [30, 12, 12, 14, 14, 90])
+        _escribir_tabla(hoja, faltantes, 4, {
+            "Días sin datos": "0", "Días en cero": "0", "Horas sueltas en cero": "0",
+            "Datos completos (%)": NUM_PCT})
+        for i in range(5, 5 + len(faltantes)):
+            texto = hoja.cell(i, 7)
+            texto.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
+            hoja.row_dimensions[i].height = min(409, 15 * -(-len(str(texto.value)) // 90))
+        hoja.freeze_panes = "C5"
+
+    # La hoja con los datos de las gráficas va al final (o se quita si no hay gráficas)
+    if datos.cell(1, 1).value is None:
+        libro.remove(datos)
+    else:
+        libro.move_sheet(datos, offset=len(libro.sheetnames))
+
+    salida = io.BytesIO()
+    libro.save(salida)
+    return salida.getvalue()
+
+
+@st.cache_data(show_spinner="Preparando el informe de alertas...", max_entries=10)
+def informe_analisis_en_cache(consumo_rango, aumentos, picos, ranking, ver_ranking, contexto, faltantes=None) -> bytes:
+    return generar_informe_analisis(consumo_rango, aumentos, picos, ranking, ver_ranking, contexto, faltantes)
 
 
 # ==========================================================
@@ -608,6 +1202,36 @@ def grafica_perfil_horario(perfil_dia: pd.DataFrame):
     return estilo_grafica(fig, "Consumo")
 
 
+DIAS_SEMANA = ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"]
+
+
+def grafica_mapa_calor(reparto_tienda: pd.DataFrame):
+    """Mapa de calor: una fila por día y una columna por hora. Azul = baja, amarillo = media, rojo = alta."""
+    dias = pd.date_range(reparto_tienda["Fecha"].min(), reparto_tienda["Fecha"].max())
+
+    def cuadricula(columna):
+        tabla = reparto_tienda.pivot(index="Fecha", columns="Hora", values=columna)
+        return tabla.reindex(index=dias, columns=COLUMNAS_HORAS)  # días sin datos: fila vacía
+
+    valores = cuadricula("Penalizada")
+    capacitiva, inductiva = (cuadricula(c).fillna(0).to_numpy() for c in COLUMNAS_CAUSA)
+    causas = [[texto_causa(c, i) for c, i in zip(fila_c, fila_i)] for fila_c, fila_i in zip(capacitiva, inductiva)]
+    fig = go.Figure(go.Heatmap(
+        z=valores.to_numpy(), x=COLUMNAS_HORAS,
+        y=[f"{DIAS_SEMANA[d.weekday()]} {d:%d/%m/%Y}" for d in dias],
+        customdata=causas, zmin=0, hoverongaps=False,
+        # Azul -> amarillo -> rojo (se distinguen también con daltonismo rojo-verde)
+        colorscale=[[0, "#2166ac"], [0.5, "#ffe066"], [1, "#d7191c"]],
+        colorbar=dict(title="Penalizada", thickness=14),
+        xgap=1, ygap=1 if len(dias) <= 120 else 0,
+        hovertemplate="%{y} · %{x}<br>Penalizada: %{z:,.2f}<br>Causa: %{customdata}<extra></extra>",
+    ))
+    fig.update_layout(height=min(1000, max(260, 18 * len(dias) + 90)), margin=dict(l=10, r=10, t=30, b=10))
+    fig.update_xaxes(side="top", type="category", showgrid=False)
+    fig.update_yaxes(type="category", autorange="reversed", showgrid=False)  # el primer día arriba
+    return fig
+
+
 def grafica_penalizada_tienda(serie: pd.DataFrame, tendencia=False, fechas_pico=None):
     """Reactiva penalizada diaria de una tienda, con línea de tendencia o picos marcados."""
     color = COLORES_ENERGIA["Reactiva penalizada"]
@@ -636,6 +1260,49 @@ def grafica_penalizada_tienda(serie: pd.DataFrame, tendencia=False, fechas_pico=
         legend=dict(orientation="h", y=-0.25, x=0), yaxis_title="Reactiva penalizada diaria",
     )
     fig.update_xaxes(title="Fecha", tickformat="%d/%m/%Y", showgrid=False)
+    fig.update_yaxes(gridcolor="rgba(128,128,128,0.2)", rangemode="tozero")
+    return fig
+
+
+def grafica_cambios(comparacion: pd.DataFrame, cantidad=10):
+    """Barras con las tiendas que más subieron (rojo) y las que más bajaron (verde agua)."""
+    suben = comparacion[comparacion["Cambio"] > 0].head(cantidad)
+    bajan = comparacion[comparacion["Cambio"] < 0].tail(cantidad)
+    datos = pd.concat([suben, bajan]).iloc[::-1]  # la que más subió, arriba
+    fig = go.Figure(go.Bar(
+        x=datos["Cambio"], y=datos["Tienda"].astype(str), orientation="h",
+        marker=dict(color=np.where(datos["Cambio"] > 0, "#ec4647", "#00b894"), cornerradius=4),
+        customdata=datos[["Período A", "Período B"]],
+        hovertemplate="%{y}<br>A: %{customdata[0]:,.2f}<br>B: %{customdata[1]:,.2f}<br>Cambio: %{x:+,.2f}<extra></extra>",
+    ))
+    fig.update_layout(
+        height=max(240, 26 * len(datos) + 80), margin=dict(l=10, r=10, t=10, b=10),
+        xaxis_title="Cambio en el promedio diario (B - A)",
+    )
+    fig.update_xaxes(gridcolor="rgba(128,128,128,0.2)", zeroline=True, zerolinecolor="rgba(128,128,128,0.6)")
+    fig.update_yaxes(type="category")
+    return fig
+
+
+def grafica_dos_periodos(consumo: pd.DataFrame, energia: str, periodo_a, periodo_b):
+    """Los dos períodos uno encima del otro: día 1 con día 1, día 2 con día 2..."""
+    por_dia = consumo.groupby("Fecha")[energia].sum()
+    fig = go.Figure()
+    for nombre, periodo, linea in [
+        ("Período A", periodo_a, dict(color="#8a8f98", width=2, dash="dot")),
+        ("Período B", periodo_b, dict(color=colores_para([energia])[energia], width=2)),
+    ]:
+        dias = pd.date_range(*periodo)
+        fig.add_scatter(
+            x=list(range(1, len(dias) + 1)), y=por_dia.reindex(dias), name=nombre, line=linea,
+            mode="lines+markers", marker=dict(size=6), customdata=[fecha_corta(d) for d in dias],
+            hovertemplate="%{customdata}: %{y:,.2f}",
+        )
+    fig.update_layout(
+        hovermode="x unified", height=400, margin=dict(l=10, r=10, t=30, b=10),
+        legend=dict(orientation="h", y=-0.25, x=0), yaxis_title=f"{energia} diaria",
+    )
+    fig.update_xaxes(title="Día del período", showgrid=False, tickprefix="Día ")
     fig.update_yaxes(gridcolor="rgba(128,128,128,0.2)", rangemode="tozero")
     return fig
 
@@ -689,6 +1356,17 @@ div[data-testid="stMetric"] {
     font-size: clamp(1.15rem, 1.6vw, 1.7rem); font-weight: 600; line-height: 1.25;
     overflow-wrap: anywhere; font-variant-numeric: tabular-nums;
 }
+/* Controles del Análisis: el texto pasa a otra línea en vez de recortarse con "…" */
+[class*="st-key-botones_mostrar"] label, .st-key-umbrales label, .st-key-solo_pico_mayor label { height: auto; }
+[class*="st-key-botones_mostrar"] label *, .st-key-umbrales label *, .st-key-solo_pico_mayor label * {
+    white-space: normal; overflow: visible; text-overflow: clip;
+}
+/* Botón "Información del archivo": verde = todo bien, amarillo = avisos, rojo = error */
+.st-key-info_ok button    { background: #0f7b3a; border-color: #0f7b3a; color: #ffffff; }
+.st-key-info_aviso button { background: #f2b705; border-color: #f2b705; color: #1f1f1f; }
+.st-key-info_error button { background: #c62828; border-color: #c62828; color: #ffffff; }
+.st-key-info_ok button:hover, .st-key-info_error button:hover { color: #ffffff; filter: brightness(1.12); }
+.st-key-info_aviso button:hover { color: #1f1f1f; filter: brightness(1.06); }
 </style>
 """
 
@@ -733,8 +1411,93 @@ def mostrar_resumen(df_original, df):
     c3.metric("Fechas", df_original["Fecha"].nunique())
     # Rango de fechas en letra pequeña debajo del número de fechas
     c3.caption(f"{fecha_corta(df['Fecha'].min())} - {fecha_corta(df['Fecha'].max())}")
-    with st.expander("Ver vista previa de los datos (primeras 20 filas)"):
+
+
+@st.dialog("Información del archivo", width="large")
+def ventana_informacion(nombre, avisos, error=None, df_original=None, df=None):
+    """Ventana con el estado de la carga, el resumen y la vista previa."""
+    if error:
+        st.error(f"❌ **{nombre}**: {error}")
+    else:
+        st.success(f"✅ Archivo cargado: **{nombre}**")
+        for aviso in avisos:
+            st.warning(f"⚠️ {aviso}")
+        mostrar_resumen(df_original, df)
+    if df_original is not None:
+        st.subheader("👀 Vista previa (primeras 20 filas)")
         st.dataframe(df_original.head(20), width="stretch", hide_index=True)
+
+
+def boton_informacion(nombre, avisos=(), error=None, df_original=None, df=None):
+    """Botón de color según el estado: verde (bien), amarillo (con avisos) o rojo (error)."""
+    if error:
+        estado, texto = "error", "❌ Información del archivo · Error"
+    elif avisos:
+        cuantos = "1 aviso" if len(avisos) == 1 else f"{len(avisos)} avisos"
+        estado, texto = "aviso", f"⚠️ Información del archivo · Cargado con {cuantos}"
+    else:
+        estado, texto = "ok", "✅ Información del archivo · Cargado correctamente"
+    with st.container(key=f"info_{estado}"):
+        if st.button(texto, key="boton_info", help="Haz clic para ver el resumen y la vista previa."):
+            ventana_informacion(nombre, avisos, error, df_original, df)
+
+
+def mostrar_error_archivo(archivo, mensaje):
+    """Error al procesar el CSV: botón rojo, mensaje y (si se puede leer) la vista previa en la ventana."""
+    try:
+        df_original = leer_csv(archivo.getvalue())
+    except ErrorArchivo:
+        df_original = None
+    boton_informacion(archivo.name, error=mensaje, df_original=df_original)
+    st.error(f"❌ {mensaje}")
+
+
+# ==========================================================
+# RECORDAR FILTROS
+# Streamlit olvida el valor de un control cuando deja de verse.
+# Al volver a guardarlo en cada actualización, no se pierde.
+# ==========================================================
+
+def recordar(clave, valor_inicial):
+    """Conserva el valor de un control; la primera vez usa el valor inicial."""
+    st.session_state[clave] = st.session_state.get(clave, valor_inicial)
+
+
+def recordar_opcion(clave, opciones):
+    """Para listas desplegables: conserva lo elegido si sigue en la lista; si no, elige la primera."""
+    if st.session_state.get(clave) not in opciones:
+        st.session_state[clave] = opciones[0]
+
+
+def recordar_filtros(contenido, contenido_dic, tabla_consumo):
+    """Conserva los filtros al cambiar de modo. Con otro archivo, fechas y exclusiones empiezan de cero."""
+    archivo_actual = hash((contenido, contenido_dic))
+    if st.session_state.get("archivo_actual") != archivo_actual:
+        for clave in list(st.session_state):
+            if str(clave).startswith(("rango_", "excluir_", "fecha_")):
+                del st.session_state[clave]
+        st.session_state["archivo_actual"] = archivo_actual
+
+    rango_completo = (tabla_consumo["Fecha"].min().date(), tabla_consumo["Fecha"].max().date())
+    for modo in ("tienda", "global", "analisis"):
+        recordar(f"rango_{modo}", rango_completo)
+    for modo in ("global", "analisis", "comparar"):
+        recordar(f"excluir_{modo}", [])
+    # Para comparar: al inicio, la primera mitad del archivo contra la segunda (igual de largas)
+    primero, ultimo = rango_completo
+    mitad = timedelta(days=max(0, ((ultimo - primero).days + 1) // 2 - 1))
+    recordar("rango_comparar_a", (primero, primero + mitad))
+    recordar("rango_comparar_b", (ultimo - mitad, ultimo))
+    for clave in ("ver_aumentos", "ver_picos", "ver_ranking", "ver_faltantes",
+                  "ver_tienda_consumo", "ver_tienda_perfil", "ver_tienda_mapa", "ver_tienda_tabla"):
+        recordar(clave, True)
+    recordar("umbral_aumento", UMBRAL_AUMENTO_PCT)
+    recordar("umbral_veces", UMBRAL_PICO_VECES)
+    recordar("umbral_z", UMBRAL_PICO_Z)
+    recordar("solo_pico_mayor", False)
+    for clave in list(st.session_state):  # tienda elegida, fecha del perfil y tiendas de las gráficas
+        if str(clave).startswith(("tienda_elegida", "fecha_", "grafica_", "comparar_")):
+            st.session_state[clave] = st.session_state[clave]
 
 
 def main():
@@ -777,33 +1540,34 @@ def main():
     try:
         df_original, df, tabla_consumo, tabla_perfil, avisos = procesar_en_cache(contenido, contenido_dic)
     except ErrorArchivo as e:
-        st.error(f"❌ {e}")
+        mostrar_error_archivo(archivo, str(e))
         return
     except Exception as e:
-        st.error(f"❌ Ocurrió un error inesperado al procesar el archivo: {e}")
+        mostrar_error_archivo(archivo, f"Ocurrió un error inesperado al procesar el archivo: {e}")
         return
 
-    st.success(f"✅ Archivo cargado: **{archivo.name}**")
-    for aviso in avisos:
-        st.warning(f"⚠️ {aviso}")
-
-    mostrar_resumen(df_original, df)
+    boton_informacion(archivo.name, avisos, df_original=df_original, df=df)
 
     # ---------- Barra lateral: elegir modo ----------
     with st.sidebar:
         st.header("3. Elegir modo")
         modo = st.radio(
-            "Modo", [MODO_TIENDA, MODO_GLOBAL, MODO_ANALISIS],
+            "Modo", [MODO_TIENDA, MODO_GLOBAL, MODO_ANALISIS, MODO_COMPARAR],
             label_visibility="collapsed",
         )
+
+    recordar_filtros(contenido, contenido_dic, tabla_consumo)
 
     st.divider()
     if modo == MODO_TIENDA:
         mostrar_modo_tienda(contenido, contenido_dic, tabla_consumo, tabla_perfil)
     elif modo == MODO_GLOBAL:
         mostrar_modo_global(tabla_consumo)
+    elif modo == MODO_ANALISIS:
+        mostrar_modo_analisis(tabla_consumo, causas_diarias_en_cache(contenido, contenido_dic),
+                              calidad_diaria_en_cache(contenido, contenido_dic))
     else:
-        mostrar_modo_analisis(tabla_consumo)
+        mostrar_modo_comparar(tabla_consumo)
 
 
 # ==========================================================
@@ -813,6 +1577,42 @@ def main():
 MODO_TIENDA = "🏬 Por tienda"
 MODO_GLOBAL = "🌎 Resumen global"
 MODO_ANALISIS = "🔎 Análisis"
+MODO_COMPARAR = "⚖️ Comparar períodos"
+
+
+def mostrar_mapa_calor(reparto):
+    """Apartado del modo 'Por tienda': cuándo hay Reactiva penalizada y qué la causa."""
+    st.subheader("🔥 Mapa de calor de Reactiva penalizada")
+    total = reparto["Penalizada"].sum()
+    if total <= 0:
+        st.success("✅ Esta tienda no tiene Reactiva penalizada en el rango elegido.")
+        return
+
+    capacitiva, inductiva = reparto["Por capacitiva"].sum(), reparto["Por inductiva"].sum()
+    por_hora = reparto.groupby("Hora")["Penalizada"].sum()
+    por_dia = reparto.groupby("Fecha")["Penalizada"].sum()
+    por_dia_semana = por_dia.groupby(por_dia.index.weekday).mean()
+    nombres = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"]
+    st.markdown(
+        f"- **Causa principal:** {texto_causa(capacitiva, inductiva)}. Por inductiva: "
+        f"{formato_numero(inductiva)}; por capacitiva: {formato_numero(capacitiva)}.\n"
+        f"- **Hora con más penalización:** {por_hora.idxmax()} "
+        f"({formato_numero(por_hora.max() / total * 100, 1)}% del total).\n"
+        f"- **Día de la semana con mayor promedio:** {nombres[por_dia_semana.idxmax()]} "
+        f"({formato_numero(por_dia_semana.max())} por día)."
+    )
+    st.plotly_chart(grafica_mapa_calor(reparto), width="stretch")
+    st.caption(
+        "Cada fila es un día y cada columna una hora (H1 = de 0:00 a 1:00). Azul = penalización baja o nula, "
+        "amarillo = media, rojo = alta; "
+        "fila vacía = día sin datos. " + EXPLICACION_CAUSA
+    )
+
+
+EXPLICACION_CAUSA = (
+    "**Causa:** la penalizada de cada hora se reparte entre capacitiva e inductiva según cuánto hubo de cada una. "
+    f"Con {PCT_CAUSA_CLARA}% o más de un lado, esa es la causa; si no, es Mixta."
+)
 
 
 def mostrar_modo_tienda(contenido, contenido_dic, tabla_consumo, tabla_perfil):
@@ -820,41 +1620,66 @@ def mostrar_modo_tienda(contenido, contenido_dic, tabla_consumo, tabla_perfil):
     tiendas = sorted(tabla_consumo["Nombre"].unique())
     with st.sidebar:
         st.header("4. Elegir tienda")
+        recordar_opcion("tienda_elegida", tiendas)
         tienda = st.selectbox(
-            "Tienda", tiendas,
+            "Tienda", tiendas, key="tienda_elegida",
             help="Puedes escribir para buscar la tienda.",
         )
 
     st.header(f"🏬 Tienda: {tienda}")
 
-    consumo_tienda = tabla_consumo[tabla_consumo["Nombre"] == tienda]
-    perfil_tienda = tabla_perfil[tabla_perfil["Nombre"] == tienda]
+    rango = selector_rango(tabla_consumo, "rango_tienda")
+    if rango is None:
+        return
+    inicio, fin = rango
+    consumo_tienda = filtrar_rango(tabla_consumo[tabla_consumo["Nombre"] == tienda], inicio, fin)
+    perfil_tienda = filtrar_rango(tabla_perfil[tabla_perfil["Nombre"] == tienda], inicio, fin)
+
+    # ---------- Botones para mostrar u ocultar cada apartado ----------
+    with st.container(horizontal=True, gap="small", key="botones_mostrar_tienda"):
+        st.markdown("**Mostrar:**", width="content")
+        ver_consumo = st.toggle("Consumo diario", key="ver_tienda_consumo")
+        ver_perfil = st.toggle("Perfil horario", key="ver_tienda_perfil")
+        ver_mapa = st.toggle("Mapa de calor", key="ver_tienda_mapa")
+        ver_tabla = st.toggle("Tabla diaria", key="ver_tienda_tabla")
+
+    if consumo_tienda.empty:
+        st.warning("Esta tienda no tiene datos en el rango de fechas elegido.")
+        return
 
     # ---------- Gráfica 1 ----------
-    st.subheader("📈 Consumo diario por tipo de energía")
-    st.plotly_chart(grafica_consumo_diario(consumo_tienda), width="stretch")
+    if ver_consumo:
+        st.subheader("📈 Consumo diario por tipo de energía")
+        st.plotly_chart(grafica_consumo_diario(consumo_tienda), width="stretch")
 
     # ---------- Gráfica 2 ----------
-    st.subheader("🕒 Perfil horario")
-    fechas = sorted(perfil_tienda["Fecha"].unique())
-    fecha = st.selectbox(
-        "Fecha", fechas,
-        format_func=lambda f: pd.Timestamp(f).strftime("%d/%m/%Y"),
-        key=f"fecha_{tienda}",
-    )
-    perfil_dia = perfil_tienda[perfil_tienda["Fecha"] == fecha]
-    st.plotly_chart(grafica_perfil_horario(perfil_dia), width="stretch")
+    if ver_perfil:
+        st.subheader("🕒 Perfil horario")
+        fechas = sorted(perfil_tienda["Fecha"].unique())
+        recordar_opcion(f"fecha_{tienda}", fechas)
+        fecha = st.selectbox(
+            "Fecha", fechas,
+            format_func=lambda f: pd.Timestamp(f).strftime("%d/%m/%Y"),
+            key=f"fecha_{tienda}",
+        )
+        perfil_dia = perfil_tienda[perfil_tienda["Fecha"] == fecha]
+        st.plotly_chart(grafica_perfil_horario(perfil_dia), width="stretch")
+
+    # ---------- Mapa de calor y causa de la penalización ----------
+    if ver_mapa:
+        mostrar_mapa_calor(repartir_penalizada(perfil_tienda))
 
     # ---------- Tabla de consumo diario ----------
-    st.subheader("🗓️ Tabla de consumo diario")
-    tabla_mostrar = consumo_tienda.drop(columns="Nombre").copy()
-    tabla_mostrar["Fecha"] = tabla_mostrar["Fecha"].dt.strftime("%d/%m/%Y")
-    tabla_mostrar.columns.name = None
-    st.dataframe(
-        tabla_mostrar, width="stretch", hide_index=True,
-        column_config={c: st.column_config.NumberColumn(format="%.2f")
-                       for c in tabla_mostrar.columns if c != "Fecha"},
-    )
+    if ver_tabla:
+        st.subheader("🗓️ Tabla de consumo diario")
+        tabla_mostrar = consumo_tienda.drop(columns="Nombre").copy()
+        tabla_mostrar["Fecha"] = tabla_mostrar["Fecha"].dt.strftime("%d/%m/%Y")
+        tabla_mostrar.columns.name = None
+        st.dataframe(
+            tabla_mostrar, width="stretch", hide_index=True,
+            column_config={c: st.column_config.NumberColumn(format="%.2f")
+                           for c in tabla_mostrar.columns if c != "Fecha"},
+        )
 
     # ---------- Descargas ----------
     st.divider()
@@ -863,12 +1688,13 @@ def mostrar_modo_tienda(contenido, contenido_dic, tabla_consumo, tabla_perfil):
     with d1:
         st.download_button(
             "Descargar informe de la tienda",
-            data=informe_tienda_en_cache(contenido, contenido_dic, tienda),
+            data=informe_tienda_en_cache(contenido, contenido_dic, tienda, inicio, fin),
             file_name=f"Informe_{tienda}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             type="primary", width="stretch",
         )
-        st.caption("Hojas: Matriz Energética, Consumo Diario y Perfil Horario.")
+        st.caption("Hojas: Matriz Energética, Consumo Diario y Perfil Horario. "
+                   f"Incluye del {fecha_corta(inicio)} al {fecha_corta(fin)}.")
     with d2:
         st.download_button(
             "Descargar matriz completa procesada",
@@ -877,25 +1703,62 @@ def mostrar_modo_tienda(contenido, contenido_dic, tabla_consumo, tabla_perfil):
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             width="stretch",
         )
-        st.caption("Todas las tiendas, incluida la Reactiva penalizada.")
+        st.caption("Todas las tiendas y todas las fechas del archivo, incluida la Reactiva penalizada.")
 
 
 # ==========================================================
-# SELECTOR DE RANGO DE FECHAS (modos 2 y 3)
+# SELECTOR DE RANGO DE FECHAS (todos los modos)
 # ==========================================================
 
-def selector_rango(tabla_consumo, clave):
+MESES = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
+         "septiembre", "octubre", "noviembre", "diciembre"]
+
+
+def fechas_rapidas(minima, maxima) -> dict:
+    """Rangos de un clic, contados desde la última fecha del archivo. Solo los que aplican."""
+    opciones = {"Todo el archivo": (minima, maxima)}
+    for dias in (7, 15, 30):
+        inicio = maxima - timedelta(days=dias - 1)
+        if inicio > minima:
+            opciones[f"Últimos {dias} días"] = (inicio, maxima)
+    fin = maxima
+    for _ in range(3):  # los 3 últimos meses del archivo
+        inicio = max(minima, fin.replace(day=1))
+        if (inicio, fin) != (minima, maxima):
+            opciones[f"{MESES[fin.month - 1].capitalize()} {fin.year}"] = (inicio, fin)
+        fin = fin.replace(day=1) - timedelta(days=1)
+        if fin < minima:
+            break
+    return opciones
+
+
+def aplicar_fecha_rapida(clave, opciones):
+    """Se ejecuta al elegir una fecha rápida: pone ese rango en el selector."""
+    eleccion = st.session_state.get(f"rapidas_{clave}")
+    if eleccion in opciones:
+        st.session_state[clave] = opciones[eleccion]
+
+
+def selector_rango(tabla_consumo, clave, titulo="📅 Rango de fechas", extra=None):
     """
-    Muestra el selector de rango de fechas. Por defecto, el rango completo del archivo.
+    Muestra el selector de rango de fechas, con un botón pequeño (⚡) de fechas rápidas al lado.
+    'extra' son fechas rápidas adicionales. Por defecto, el rango completo del archivo.
     Devuelve (inicio, fin) o None si todavía falta elegir la fecha final.
     """
     minima = tabla_consumo["Fecha"].min().date()
     maxima = tabla_consumo["Fecha"].max().date()
-    rango = st.date_input(
-        "📅 Rango de fechas", value=(minima, maxima),
-        min_value=minima, max_value=maxima, format="DD/MM/YYYY", key=clave,
-        help="Elige la fecha inicial y luego la final.",
-    )
+    opciones = {**(extra or {}), **fechas_rapidas(minima, maxima)}
+    with st.container(horizontal=True, vertical_alignment="bottom", gap="small", key=f"fechas_{clave}"):
+        rango = st.date_input(
+            titulo,  # el valor inicial lo pone recordar_filtros()
+            min_value=minima, max_value=maxima, format="DD/MM/YYYY", key=clave,
+            help="Elige la fecha inicial y luego la final. El botón ⚡ trae fechas rápidas.",
+        )
+        st.menu_button(
+            "⚡", list(opciones), key=f"rapidas_{clave}", type="tertiary",
+            help="Fechas rápidas (contadas desde la última fecha del archivo)",
+            on_click=aplicar_fecha_rapida, args=(clave, opciones),
+        )
     if not isinstance(rango, (tuple, list)) or len(rango) < 2:
         st.info("Elige también la fecha final del rango.")
         return None
@@ -912,20 +1775,21 @@ def mostrar_tarjetas_totales(totales: dict):
     st.markdown(f'<div class="tarjetas">{tarjetas}</div>', unsafe_allow_html=True)
 
 
-def filtro_tiendas(consumo_rango, clave):
+def filtro_tiendas(consumo_rango, clave, todas):
     """
     Lista para EXCLUIR una o varias tiendas (vacía = se usan todas).
+    'todas' son las tiendas del archivo: así, una excluida sigue excluida aunque cambie el rango.
     Devuelve la tabla sin las tiendas excluidas.
     """
-    tiendas = sorted(consumo_rango["Nombre"].unique())
     excluidas = st.multiselect(
-        "🚫 Excluir tiendas", tiendas, key=clave,
+        "🚫 Excluir tiendas", sorted(todas), key=clave,
         placeholder="Todas las tiendas incluidas. Escribe o elige para excluir…",
         help="Las tiendas que elijas aquí no se tienen en cuenta.",
     )
+    resultado = consumo_rango[~consumo_rango["Nombre"].isin(excluidas)]
     if excluidas:
-        st.caption(f"Se excluyeron {len(excluidas)} tienda(s); se usan {len(tiendas) - len(excluidas)}.")
-    return consumo_rango[~consumo_rango["Nombre"].isin(excluidas)]
+        st.caption(f"Se excluyeron {len(excluidas)} tienda(s); se usan {resultado['Nombre'].nunique()}.")
+    return resultado
 
 
 def formato_numero(valor, decimales=2) -> str:
@@ -951,7 +1815,7 @@ def mostrar_modo_global(tabla_consumo):
         return
 
     # ---------- Filtro de tiendas (afecta todo este modo) ----------
-    consumo_rango = filtro_tiendas(consumo_rango, "excluir_global")
+    consumo_rango = filtro_tiendas(consumo_rango, "excluir_global", tabla_consumo["Nombre"].unique())
     if consumo_rango.empty:
         st.warning("Excluiste todas las tiendas: no hay datos para mostrar.")
         return
@@ -973,15 +1837,53 @@ def mostrar_modo_global(tabla_consumo):
 # MODO 3 - ANÁLISIS (alertas de Reactiva penalizada)
 # ==========================================================
 
+def orden_tienda(nombre):
+    """Para ordenar: primero las tiendas con número (de menor a mayor) y luego las demás por nombre."""
+    nombre = str(nombre)
+    return (0, int(nombre), "") if nombre.isdecimal() else (1, 0, nombre)
+
+
 def selector_tienda_grafica(tiendas, clave):
-    """Lista desplegable para ver la gráfica de una de las tiendas de la alerta."""
+    """Lista desplegable (en orden de número) para ver la gráfica de una de las tiendas de la alerta."""
+    tiendas = sorted(tiendas, key=orden_tienda)
+    recordar_opcion(clave, tiendas)
     return st.selectbox(
         "Ver gráfica de la tienda", tiendas, key=clave,
         help="Puedes escribir para buscar la tienda.",
     )
 
 
-def mostrar_modo_analisis(tabla_consumo):
+def controles_umbrales(ver_aumentos, ver_picos):
+    """Campos para digitar los umbrales. Devuelve (aumento %, veces sobre lo normal, sensibilidad)."""
+    with st.container(border=True, key="umbrales"):
+        st.markdown("**⚙️ Umbrales de las alertas**")
+        u1, u2, u3 = st.columns(3, vertical_alignment="bottom")
+        aumento = u1.number_input(
+            "Aumento mínimo (%)", min_value=1.0, max_value=1000.0, step=5.0, format="%.1f",
+            key="umbral_aumento", disabled=not ver_aumentos,
+            help="**Rango permitido: 1 a 1000 %.** Por defecto: 20 %.\n\n"
+                 "Cuánto debe subir el promedio diario entre la primera y la segunda mitad del rango "
+                 "para que la tienda salga en \"Reactiva en aumento\". Más bajo = más alertas.",
+        )
+        veces = u2.number_input(
+            "Pico: veces sobre lo normal", min_value=1.0, max_value=50.0, step=0.5, format="%.1f",
+            key="umbral_veces", disabled=not ver_picos,
+            help="**Rango permitido: 1 a 50 veces.** Por defecto: 1,5.\n\n"
+                 "Un día solo es pico si llega al menos a este número de veces el valor normal de la tienda. "
+                 "Por ejemplo, 2 = el doble de lo normal. Más bajo = más alertas.",
+        )
+        sensibilidad = u3.number_input(
+            "Pico: sensibilidad", min_value=1.0, max_value=20.0, step=0.5, format="%.1f",
+            key="umbral_z", disabled=not ver_picos,
+            help="**Rango permitido: 1 a 20.** Por defecto: 3,5.\n\n"
+                 "Qué tan raro debe ser un día comparado con lo que suele variar esa tienda. "
+                 "Un pico debe cumplir esta condición y también la de \"veces sobre lo normal\". "
+                 "Más bajo = más alertas; más alto = solo los casos extremos.",
+        )
+    return aumento, veces, sensibilidad
+
+
+def mostrar_modo_analisis(tabla_consumo, causas, calidad):
     st.header("🔎 Análisis de Reactiva penalizada")
 
     rango = selector_rango(tabla_consumo, "rango_analisis")
@@ -994,18 +1896,33 @@ def mostrar_modo_analisis(tabla_consumo):
         return
 
     # ---------- Filtro de tiendas ----------
-    # Afecta las tablas de los 3 apartados y la gráfica del ranking.
+    # Afecta las tablas de los 4 apartados y la gráfica del ranking.
     # Las gráficas de "aumento" y "picos" muestran la tienda que elijas en su propia lista.
-    consumo_rango = filtro_tiendas(consumo_rango, "excluir_analisis")
+    todas = set(consumo_rango["Nombre"])
+    consumo_rango = filtro_tiendas(consumo_rango, "excluir_analisis", tabla_consumo["Nombre"].unique())
+    excluidas = sorted(todas - set(consumo_rango["Nombre"]))
     if consumo_rango.empty:
         st.warning("Excluiste todas las tiendas: no hay datos para analizar.")
         return
 
     # ---------- Botones para mostrar u ocultar cada apartado ----------
-    b1, b2, b3 = st.columns(3)
-    ver_aumentos = b1.toggle("Mostrar: Reactiva en aumento", value=True)
-    ver_picos = b2.toggle("Mostrar: Picos", value=True)
-    ver_ranking = b3.toggle("Mostrar: Mayor Reactiva", value=True)
+    # Van en fila y, si no caben, bajan a la siguiente línea
+    with st.container(horizontal=True, gap="small", key="botones_mostrar"):
+        ver_aumentos = st.toggle("Mostrar: Reactiva en aumento", key="ver_aumentos")
+        ver_picos = st.toggle("Mostrar: Picos", key="ver_picos")
+        ver_ranking = st.toggle("Mostrar: Mayor Reactiva", key="ver_ranking")
+        ver_faltantes = st.toggle("Mostrar: Datos faltantes", key="ver_faltantes")
+
+    umbral_aumento, umbral_veces, umbral_z = controles_umbrales(ver_aumentos, ver_picos)
+
+    # Causa (capacitiva o inductiva) de las mismas tiendas y fechas que se están viendo
+    causas = filtrar_rango(causas, inicio, fin)
+    causas = causas[causas["Nombre"].isin(consumo_rango["Nombre"])]
+    ranking = agregar_causa(ranking_penalizada(consumo_rango), causas)
+
+    # Espacio para el botón del informe: se llena al final, cuando ya se conocen las alertas
+    zona_informe = st.container()
+    aumentos = picos = faltantes = None
 
     formato_2 = st.column_config.NumberColumn(format="%.2f")
 
@@ -1015,11 +1932,11 @@ def mostrar_modo_analisis(tabla_consumo):
         st.subheader("📈 1. Tiendas con Reactiva penalizada en aumento")
         st.caption(
             f"Compara el promedio diario de la segunda mitad del rango con el de la primera. "
-            f"Alerta si sube {UMBRAL_AUMENTO_PCT}% o más con tendencia al alza. "
+            f"Alerta si sube {formato_numero(umbral_aumento, 1)}% o más con tendencia al alza. "
             f"**Abrupto** = subió de golpe (desde la fecha indicada); **Gradual** = subió poco a poco. "
             f"Solo se analizan tiendas con al menos {MIN_DIAS_ANALISIS} días en el rango."
         )
-        aumentos = detectar_aumentos(consumo_rango)
+        aumentos = agregar_causa(detectar_aumentos(consumo_rango, umbral_aumento), causas)
         if aumentos.empty:
             st.success("✅ Ninguna tienda muestra un aumento de Reactiva penalizada en este rango.")
         else:
@@ -1045,9 +1962,15 @@ def mostrar_modo_analisis(tabla_consumo):
         st.subheader("⚡ 2. Picos de Reactiva penalizada")
         st.caption(
             "Días en los que la Reactiva penalizada de una tienda fue mucho mayor que su valor "
-            f"normal (la mediana de la tienda en el rango) y al menos {UMBRAL_PICO_VECES} veces ese valor."
+            f"normal (la mediana de la tienda en el rango) y al menos {formato_numero(umbral_veces, 1)} veces ese valor."
         )
-        picos = detectar_picos(consumo_rango)
+        solo_mayor = st.toggle(
+            "Mostrar solo el pico más alto de cada tienda", key="solo_pico_mayor",
+            help="Apagado: muestra todos los picos. Encendido: deja uno solo por tienda, el más alto.",
+        )
+        picos = agregar_causa(detectar_picos(consumo_rango, umbral_z, umbral_veces), causas, por_dia=True)
+        if solo_mayor:
+            picos = solo_pico_mas_alto(picos)
         if picos.empty:
             st.success("✅ No se encontraron picos de Reactiva penalizada en este rango.")
         else:
@@ -1078,7 +2001,6 @@ def mostrar_modo_analisis(tabla_consumo):
     if ver_ranking:
         st.divider()
         st.subheader("🏆 3. Tiendas con mayor Reactiva penalizada")
-        ranking = ranking_penalizada(consumo_rango)
         cantidad = min(15, len(ranking))
         st.caption(
             f"Total de Reactiva penalizada de cada tienda del {fecha_corta(inicio)} al {fecha_corta(fin)}. "
@@ -1093,6 +2015,136 @@ def mostrar_modo_analisis(tabla_consumo):
                 "% del total": st.column_config.NumberColumn(format="%.1f%%"),
             },
         )
+
+    # ---------- 4. Datos faltantes ----------
+    if ver_faltantes:
+        st.divider()
+        st.subheader("🕳️ 4. Datos faltantes")
+        st.caption(
+            "Días que no están y horas en las que la tienda no consumió ni entregó energía activa. "
+            "Pueden ser fallas del medidor o de la comunicación, y alterar las alertas de arriba."
+        )
+        usadas = sorted(set(tabla_consumo["Nombre"]) - set(st.session_state["excluir_analisis"]), key=orden_tienda)
+        faltantes, sin_nadie = detectar_faltantes(calidad, inicio, fin, usadas)
+        if sin_nadie:
+            st.info(f"Ninguna tienda tiene datos en estas fechas: {fechas_resumidas(sin_nadie)}. "
+                    "No se cuentan como falla de cada tienda.")
+        if faltantes.empty:
+            st.success("✅ Todas las tiendas tienen sus datos completos en este rango.")
+        else:
+            st.warning(f"⚠️ {len(faltantes)} tienda(s) con datos faltantes o en cero.")
+            st.dataframe(
+                faltantes, width="stretch", hide_index=True,
+                column_config={
+                    "Datos completos (%)": st.column_config.NumberColumn(format="%.1f%%"),
+                    "Detalle": st.column_config.TextColumn(
+                        width="large", help="Haz doble clic en la celda para leerla completa."),
+                },
+            )
+
+    # ---------- Informe en Excel con lo que se ve en pantalla ----------
+    with zona_informe:
+        if not (ver_aumentos or ver_picos or ver_ranking or ver_faltantes):
+            st.info("Activa al menos un apartado para ver las alertas y descargar el informe.")
+            return
+        ahora = datetime.now(timezone(timedelta(hours=-5)))  # hora de Colombia
+        contexto = {
+            "inicio": inicio, "fin": fin, "excluidas": excluidas,
+            "umbral_aumento": umbral_aumento, "umbral_veces": umbral_veces, "umbral_z": umbral_z,
+            "solo_mayor": st.session_state["solo_pico_mayor"], "generado": fecha_corta(ahora.date()),
+            "causa": texto_causa(*causas[COLUMNAS_CAUSA].sum()),
+        }
+        st.download_button(
+            "📥 Descargar informe de alertas (Excel)",
+            data=informe_analisis_en_cache(
+                consumo_rango, aumentos, picos, ranking, ver_ranking, contexto, faltantes),
+            file_name=f"Informe_Alertas_{ahora.strftime('%Y%m%d_%H%M%S')}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            type="primary", key="descargar_alertas",
+        )
+        st.caption(
+            "Incluye solo lo que ves ahora: rango de fechas, tiendas, umbrales y apartados activos. "
+            f"Trae los datos de todas las tiendas con alertas y gráficas del top {TOP_GRAFICAS} de cada apartado."
+        )
+        st.caption(EXPLICACION_CAUSA + " En la tabla de picos es la causa de ese día; en las otras, la de todo el rango.")
+
+
+# ==========================================================
+# MODO 4 - COMPARAR DOS PERÍODOS
+# ==========================================================
+
+def mostrar_modo_comparar(tabla_consumo):
+    st.header("⚖️ Comparar dos períodos")
+    st.caption(
+        "Compara el **promedio diario** de cada período, así el resultado es justo aunque tengan "
+        "distinta cantidad de días. Sirve, por ejemplo, para ver si una reparación funcionó."
+    )
+
+    # ---------- Los dos períodos ----------
+    columna_a, columna_b = st.columns(2)
+    extra = {}
+    actual_b = st.session_state["rango_comparar_b"]
+    if len(actual_b) == 2:  # fecha rápida para A: igual de largo que B y justo antes
+        inicio_a = actual_b[0] - (actual_b[1] - actual_b[0]) - timedelta(days=1)
+        if inicio_a >= tabla_consumo["Fecha"].min().date():
+            extra = {"Justo antes del período B": (inicio_a, actual_b[0] - timedelta(days=1))}
+    with columna_a:
+        periodo_a = selector_rango(tabla_consumo, "rango_comparar_a", "📅 Período A (antes)", extra)
+    with columna_b:
+        periodo_b = selector_rango(tabla_consumo, "rango_comparar_b", "📅 Período B (después)")
+    if periodo_a is None or periodo_b is None:
+        return
+    if periodo_a[0] <= periodo_b[1] and periodo_b[0] <= periodo_a[1]:
+        st.warning("⚠️ Los dos períodos comparten días. La comparación es más clara si no se cruzan.")
+
+    consumo = filtro_tiendas(tabla_consumo, "excluir_comparar", tabla_consumo["Nombre"].unique())
+    prom_a, prom_b = promedios_por_tienda(consumo, periodo_a), promedios_por_tienda(consumo, periodo_b)
+    comunes = prom_a.index.intersection(prom_b.index)
+    if comunes.empty:
+        st.warning("No hay tiendas con datos en los dos períodos.")
+        return
+    solo_una = sorted(set(prom_a.index) ^ set(prom_b.index), key=orden_tienda)
+    if solo_una:
+        st.info(f"{len(solo_una)} tienda(s) solo tienen datos en uno de los períodos y no se comparan: "
+                f"{', '.join(solo_una)}.")
+    prom_a, prom_b = prom_a.loc[comunes], prom_b.loc[comunes]
+    consumo = consumo[consumo["Nombre"].isin(comunes)]
+
+    numero = st.column_config.NumberColumn(format="%.2f")
+    cambio = st.column_config.NumberColumn(format="%+.2f")
+    porcentaje = st.column_config.NumberColumn(format="%+.1f%%", help="Vacío = en el período A era 0.")
+    formatos = {"Período A": numero, "Período B": numero, "Cambio": cambio, "Cambio (%)": porcentaje,
+                "Tienda": st.column_config.TextColumn(width="medium")}
+
+    # ---------- Todas las tiendas ----------
+    st.subheader("🌎 Todas las tiendas, promedio diario")
+    st.dataframe(comparar_totales(prom_a, prom_b), width="stretch", hide_index=True, column_config=formatos)
+
+    # ---------- Por tienda ----------
+    st.subheader("🏬 Cambio de cada tienda")
+    energias = sorted(prom_a.columns, key=lambda t: (t != "Reactiva penalizada", t))
+    recordar_opcion("comparar_energia", energias)
+    energia = st.selectbox("Tipo de energía", energias, key="comparar_energia")
+    tabla = comparar_tiendas(prom_a, prom_b, energia)
+    sube, baja = (("🔴 Empeoraron", "🟢 Mejoraron") if energia == "Reactiva penalizada" else ("🔺 Subieron", "🔻 Bajaron"))
+    sin_cambio = tabla["Resultado"].str.startswith("⚪")
+    c1, c2, c3 = st.columns(3)
+    c1.metric(sube, int((~sin_cambio & (tabla["Cambio"] > 0)).sum()))
+    c2.metric(baja, int((~sin_cambio & (tabla["Cambio"] < 0)).sum()))
+    c3.metric("⚪ Sin cambio importante", int(sin_cambio.sum()), help=f"El cambio es menor al {PCT_SIN_CAMBIO}%.")
+    if (tabla["Cambio"] != 0).any():
+        st.plotly_chart(grafica_cambios(tabla), width="stretch")
+        st.caption("Hasta 10 tiendas que más subieron (rojo) y 10 que más bajaron (verde). La tabla las trae todas.")
+    st.dataframe(tabla, width="stretch", hide_index=True, column_config=formatos)
+
+    # ---------- Los dos períodos en la misma gráfica ----------
+    st.subheader("📈 Día a día")
+    todas = "Todas las tiendas"
+    opciones = [todas] + sorted(comunes, key=orden_tienda)
+    recordar_opcion("comparar_tienda", opciones)
+    tienda = st.selectbox("Ver gráfica de", opciones, key="comparar_tienda", help="Puedes escribir para buscar la tienda.")
+    datos = consumo if tienda == todas else consumo[consumo["Nombre"] == tienda]
+    st.plotly_chart(grafica_dos_periodos(datos, energia, periodo_a, periodo_b), width="stretch")
 
 
 if __name__ == "__main__":
